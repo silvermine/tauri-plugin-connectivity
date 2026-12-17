@@ -22,7 +22,6 @@ class Connectivity(context: Context) {
          ?: return NativeConnectionStatus.disconnected().toJSObject()
 
       val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-      val isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
 
       if (!AndroidConnectivityMapper.isConnected(hasInternet)) {
          return NativeConnectionStatus.disconnected().toJSObject()
@@ -39,7 +38,6 @@ class Connectivity(context: Context) {
          connected = true,
          metered = metered,
          constrained = AndroidConnectivityMapper.isConstrained(
-            isValidated,
             isBackgroundRestricted(manager),
             metered
          ),
@@ -90,7 +88,8 @@ class Connectivity(context: Context) {
    }
 
    private fun isBackgroundRestricted(manager: ConnectivityManager): Boolean {
-      // Data Saver's restrict-background status was added after API 23.
+      // API 24 added this status. It is `ENABLED` for Data Saver and when the user
+      // turns off background data for this app.
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
          return false
       }

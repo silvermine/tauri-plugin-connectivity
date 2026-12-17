@@ -45,8 +45,8 @@ export interface ConnectionStatus {
     *   primary device is metered, or ModemManager reports cellular roaming;
     *   unknown values and the passive fallback can return `null`
     * - **iOS:** `NWPath.isConstrained` (Low Data Mode)
-    * - **Android:** missing `NET_CAPABILITY_VALIDATED`, or Data Saver /
-    *   `RESTRICT_BACKGROUND_STATUS` on a metered active network
+    * - **Android:** `RESTRICT_BACKGROUND_STATUS_ENABLED` (Data Saver, or the
+    *   app's background data turned off) on a metered active network
     */
    constrained: boolean | null;
 

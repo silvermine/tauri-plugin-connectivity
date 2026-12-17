@@ -103,8 +103,8 @@ pub struct ConnectionStatus {
    ///   unknown or unavailable source signals and passive fallback can return
    ///   [`None`]
    /// - **iOS:** `NWPath.isConstrained` (Low Data Mode)
-   /// - **Android:** missing `NET_CAPABILITY_VALIDATED`, or Data Saver /
-   ///   `RESTRICT_BACKGROUND_STATUS` on a metered active network
+   /// - **Android:** `RESTRICT_BACKGROUND_STATUS_ENABLED` (Data Saver, or the
+   ///   app's background data turned off) on a metered active network
    pub constrained: Option<bool>,
 
    /// The physical or logical transport used to connect to the network.
