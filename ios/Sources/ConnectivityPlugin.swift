@@ -7,6 +7,10 @@ private struct SupportedConnectionTypesPayload: Encodable {
    let value: [ConnectionType]
 }
 
+private struct ObserveConnectionStatusArgs: Decodable {
+   let channel: Channel
+}
+
 class ConnectivityPlugin: Plugin {
    // Keep equal to `NOT_YET_KNOWN_CODE` in `src/not_yet_known.rs`. A plugin test checks it.
    private static let notYetKnownCode = "NOT_YET_KNOWN"
@@ -24,6 +28,7 @@ class ConnectivityPlugin: Plugin {
    // `monitor.currentPath` is no substitute: until then, it is an empty path
    // reported as unsatisfied.
    private var latestPath: NWPath?
+   private var statusChannel: Channel?
 
    override init() {
       super.init()
@@ -31,6 +36,7 @@ class ConnectivityPlugin: Plugin {
          guard let self else { return }
          self.stateQueue.async {
             self.latestPath = path
+            self.sendStatus(of: path)
          }
       }
       monitor.start(queue: monitorQueue)
@@ -45,6 +51,29 @@ class ConnectivityPlugin: Plugin {
    @objc public func connectionStatus(_ invoke: Invoke) throws {
       guard let path = knownPath() else {
          invoke.reject(Self.statusNotYetKnownMessage, code: Self.notYetKnownCode)
+         return
+      }
+
+      invoke.resolve(Self.connectionStatusPayload(path))
+   }
+
+   /// Returns the current network connection status, or nothing before the
+   /// monitor reports its first path, then sends the status of every later
+   /// path update through the given channel. The channel replaces the one of
+   /// any earlier call.
+   @objc public func observeConnectionStatus(_ invoke: Invoke) throws {
+      let args = try invoke.parseArgs(ObserveConnectionStatusArgs.self)
+
+      // Setting the channel and reading the path in one block sends every later
+      // update through the channel, and no update older than this answer.
+      let path = stateQueue.sync { () -> NWPath? in
+         statusChannel = args.channel
+         return latestPath
+      }
+
+      guard let path else {
+         // Answers null. The first path update sends the first status.
+         invoke.resolve()
          return
       }
 
@@ -73,6 +102,17 @@ class ConnectivityPlugin: Plugin {
 
    private func knownPath() -> NWPath? {
       stateQueue.sync { latestPath }
+   }
+
+   // Runs on stateQueue, which fixes the order of the messages.
+   private func sendStatus(of path: NWPath) {
+      guard let channel = statusChannel else { return }
+
+      do {
+         try channel.send(Self.connectionStatusPayload(path))
+      } catch {
+         Logger.error("Failed to send a connection status change: \(error)")
+      }
    }
 
    // Adapter over `IosConnectivityMapper`
