@@ -345,4 +345,11 @@ mod tests {
          serde_json::to_string(&publisher.snapshot().unwrap()).unwrap()
       );
    }
+
+   #[test]
+   fn the_guest_js_listens_for_the_change_event() {
+      let guest_js = include_str!("../guest-js/index.ts");
+
+      assert!(guest_js.contains(CONNECTION_STATUS_CHANGED_EVENT));
+   }
 }

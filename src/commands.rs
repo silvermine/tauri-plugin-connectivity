@@ -115,3 +115,18 @@ pub(crate) async fn observe_connection_status<R: Runtime>(
       })?
       .inspect(|snapshot| debug!(?snapshot, "observing connection status for the frontend"))
 }
+
+#[cfg(test)]
+mod tests {
+   use rstest::rstest;
+
+   const GUEST_JS: &str = include_str!("../guest-js/index.ts");
+
+   #[rstest]
+   #[case::connection_status("connection_status")]
+   #[case::supported_connection_types("supported_connection_types")]
+   #[case::observe_connection_status("observe_connection_status")]
+   fn the_guest_js_invokes_each_command_by_its_name(#[case] command: &str) {
+      assert!(GUEST_JS.contains(&format!("'plugin:connectivity|{command}'")));
+   }
+}

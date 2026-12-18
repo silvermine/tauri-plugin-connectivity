@@ -1,4 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+
+const CONNECTION_STATUS_CHANGED_EVENT = 'connectivity://connection-status-changed';
 
 // The `Display` texts of `Error::NotYetKnown` and
 // `Error::SupportedConnectionTypesNotYetKnown` in the `connectivity` crate. A Rust
@@ -123,6 +127,10 @@ export async function connectionStatus(): Promise<ConnectionStatus> {
  * On Android, transports not declared as `PackageManager` system features are
  * reported only while currently active.
  *
+ * On macOS and iOS, once a handler of {@link onConnectionStatusChanged} has received a
+ * status, the supported transports are known too, so a call that rejected because they
+ * were not known yet can be made again from that first handler call.
+ *
  * @throws Rejects with a string error when the platform is unsupported, when the
  * transports are not known yet, or when native transport detection fails.
  * Unsupported platforms use the message
@@ -142,11 +150,82 @@ export async function supportedConnectionTypes(): Promise<Exclude<ConnectionType
  * Returns whether `error`, a rejection of {@link connectionStatus} or
  * {@link supportedConnectionTypes}, means that the platform has not reported a network
  * path yet. A later call can succeed. Only macOS and iOS reject this way, right after
- * the app starts.
+ * the app starts; {@link onConnectionStatusChanged} reports the status once it is known.
  *
  * @param error - the rejection reason to check
  * @returns `true` when `error` is one of the "not known yet" messages
  */
 export function isNotYetKnown(error: unknown): boolean {
    return typeof error === 'string' && NOT_YET_KNOWN_MESSAGES.includes(error);
+}
+
+/**
+ * A connection status and its position in the plugin's stream of changes. A higher
+ * `sequence` means a newer status.
+ */
+interface ConnectionStatusSnapshot {
+   sequence: number;
+   status: ConnectionStatus;
+}
+
+/**
+ * Calls `handler` with the current network connection status, and then each time the
+ * status changes, until the returned function is called.
+ *
+ * When the status is known, the first call reports it before the returned promise
+ * resolves, so there is no need for a separate {@link connectionStatus} call that could
+ * race the first change. On macOS and iOS, right after the app starts, the platform may
+ * not have reported a status yet: the first call then comes when the first status
+ * arrives, which can be after the promise resolves. A call made before the promise
+ * resolves, such as a first call that reports a known status, cannot use the returned
+ * function yet. The plugin reports only a status that differs from the one before in at
+ * least one field. Several changes in quick succession can be reported as one call with
+ * the newest status.
+ *
+ * The changes arrive as a Tauri event, so the webview needs `core:event:allow-listen` and
+ * `core:event:allow-unlisten`, both part of `core:default`, as well as
+ * `connectivity:allow-observe-connection-status`, part of `connectivity:default`. The
+ * calls stop when the page reloads.
+ *
+ * @param handler - called with each new {@link ConnectionStatus}
+ * @returns A promise that resolves with a function that stops the calls.
+ * @throws Rejects with the same string errors as {@link connectionStatus}, and leaves no
+ * listener, when the platform is unsupported or when the plugin cannot start observing
+ * connection changes. A later call can succeed. It does not reject because the status is
+ * not known yet or could not be read: the first call then comes when a status is known.
+ * An error that `handler` throws in a call made before the promise resolves can also
+ * reject it.
+ */
+export async function onConnectionStatusChanged(
+   handler: (status: ConnectionStatus) => void
+): Promise<UnlistenFn> {
+   let lastSequence = 0;
+
+   // The answer and the events can arrive in either order. Applying only a newer sequence
+   // keeps the newest status whichever arrives first.
+   const apply = (snapshot: ConnectionStatusSnapshot): void => {
+      if (snapshot.sequence > lastSequence) {
+         lastSequence = snapshot.sequence;
+         handler(snapshot.status);
+      }
+   };
+
+   // Listen before starting the observer, so no change published in between is lost.
+   const unlisten = await listen<ConnectionStatusSnapshot>(CONNECTION_STATUS_CHANGED_EVENT, (event) => {
+      apply(event.payload);
+   });
+
+   try {
+      // `null` means the status is not known yet, and the first event will carry it.
+      const snapshot = await invoke<ConnectionStatusSnapshot | null>('plugin:connectivity|observe_connection_status');
+
+      if (snapshot) {
+         apply(snapshot);
+      }
+   } catch(error) {
+      unlisten();
+      throw error;
+   }
+
+   return unlisten;
 }
