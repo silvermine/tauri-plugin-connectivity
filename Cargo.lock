@@ -3207,6 +3207,7 @@ name = "tauri-plugin-connectivity"
 version = "0.1.0"
 dependencies = [
  "connectivity",
+ "rstest",
  "serde",
  "tauri",
  "tauri-plugin",

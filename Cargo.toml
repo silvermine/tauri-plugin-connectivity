@@ -22,3 +22,6 @@ tracing = { version = "0.1.41", default-features = false, features = ["std", "lo
 
 [build-dependencies]
 tauri-plugin = { version = "2.7.1", features = ["build"] }
+
+[dev-dependencies]
+rstest = { version = "0.28.0", default-features = false }

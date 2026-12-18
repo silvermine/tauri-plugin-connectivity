@@ -1,6 +1,7 @@
 mod commands;
 #[cfg(mobile)]
 mod mobile;
+mod not_yet_known;
 
 pub use connectivity::{ConnectionStatus, ConnectionType, Error, Result};
 
@@ -45,6 +46,9 @@ impl Connectivity {
 #[cfg(mobile)]
 impl<R: Runtime> Connectivity<R> {
    /// Returns the current network connection status.
+   ///
+   /// On iOS, a call made before the platform's first network path update
+   /// returns [`Error::NotYetKnown`].
    pub fn connection_status(&self) -> Result<ConnectionStatus> {
       debug!("querying mobile connectivity status from plugin state");
       self.0.connection_status()
@@ -56,6 +60,9 @@ impl<R: Runtime> Connectivity<R> {
    /// networks, while iOS reports only interfaces available to the current
    /// satisfied network path. A recovered inventory can be a best-effort
    /// partial result.
+   ///
+   /// On iOS, a call made before the platform's first network path update
+   /// returns [`Error::SupportedConnectionTypesNotYetKnown`].
    pub fn supported_connection_types(&self) -> Result<Vec<ConnectionType>> {
       debug!("querying mobile supported connection types from plugin state");
       self.0.supported_connection_types()

@@ -10,7 +10,8 @@ pub enum Error {
    Unsupported,
 
    /// The platform has not reported a network path yet; a later call can
-   /// succeed. Only macOS returns it.
+   /// succeed. This crate returns it only on macOS; the Tauri plugin also
+   /// returns it on iOS.
    NotYetKnown,
 
    /// The platform-specific backend failed while detecting connection status.
@@ -20,7 +21,8 @@ pub enum Error {
    SupportedConnectionTypesUnsupported,
 
    /// The platform has not reported a network path yet; a later call can
-   /// succeed. Only macOS returns it.
+   /// succeed. This crate returns it only on macOS; the Tauri plugin also
+   /// returns it on iOS.
    SupportedConnectionTypesNotYetKnown,
 
    /// The platform-specific backend failed while enumerating supported connection types.

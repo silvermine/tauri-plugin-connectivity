@@ -1,9 +1,10 @@
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use tauri::plugin::mobile::PluginInvokeError;
+use tauri::plugin::mobile::{ErrorResponse, PluginInvokeError};
 use tauri::plugin::{PluginApi, PluginHandle};
 use tauri::{AppHandle, Runtime};
 
+use crate::not_yet_known::{status_error, supported_types_error};
 use crate::{ConnectionStatus, ConnectionType};
 
 #[cfg(target_os = "android")]
@@ -23,6 +24,14 @@ fn detection_error(error: PluginInvokeError) -> crate::Error {
    crate::Error::DetectionFailed {
       message: error.to_string(),
       code: None,
+   }
+}
+
+/// Returns the code that the native side rejected the call with, if any.
+fn rejection_code(error: &PluginInvokeError) -> Option<&str> {
+   match error {
+      PluginInvokeError::InvokeRejected(ErrorResponse { code, .. }) => code.as_deref(),
+      _ => None,
    }
 }
 
@@ -48,26 +57,27 @@ pub struct Connectivity<R: Runtime>(PluginHandle<R>);
 
 impl<R: Runtime> Connectivity<R> {
    /// Returns the current network connection status.
+   ///
+   /// On iOS, a call made before the platform reports its first network path
+   /// returns [`crate::Error::NotYetKnown`].
    pub fn connection_status(&self) -> crate::Result<ConnectionStatus> {
       // Calls the native `connectionStatus` command, implemented by
       // `ConnectivityPlugin` on Android and the iOS plugin on iOS.
       self
          .0
          .run_mobile_plugin(COMMAND_CONNECTION_STATUS, ())
-         .map_err(detection_error)
+         .map_err(|error| status_error(rejection_code(&error), error.to_string()))
    }
 
    /// Returns the connection transport classes reported by the mobile backend.
+   ///
+   /// On iOS, a call made before the platform reports its first network path
+   /// returns [`crate::Error::SupportedConnectionTypesNotYetKnown`].
    pub fn supported_connection_types(&self) -> crate::Result<Vec<ConnectionType>> {
       let result: MobileSupportedConnectionTypes = self
          .0
          .run_mobile_plugin(COMMAND_SUPPORTED_CONNECTION_TYPES, ())
-         .map_err(
-            |error| crate::Error::SupportedConnectionTypesDetectionFailed {
-               message: error.to_string(),
-               code: None,
-            },
-         )?;
+         .map_err(|error| supported_types_error(rejection_code(&error), error.to_string()))?;
       Ok(result.value)
    }
 }

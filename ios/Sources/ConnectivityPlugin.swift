@@ -16,28 +16,29 @@ private struct SupportedConnectionTypesPayload: Encodable {
 }
 
 class ConnectivityPlugin: Plugin {
+   // Keep equal to `NOT_YET_KNOWN_CODE` in `src/not_yet_known.rs`. A plugin test checks it.
+   private static let notYetKnownCode = "NOT_YET_KNOWN"
+   // Keep equal to the `Display` texts of `Error::NotYetKnown` and
+   // `Error::SupportedConnectionTypesNotYetKnown` in the `connectivity` crate. A plugin test
+   // checks them.
+   private static let statusNotYetKnownMessage = "connection status is not known yet"
+   private static let supportedTypesNotYetKnownMessage =
+      "supported connection types are not known yet"
+
    private let monitor = NWPathMonitor()
    private let monitorQueue = DispatchQueue(label: "tauri.plugin.connectivity.path")
    private let stateQueue = DispatchQueue(label: "tauri.plugin.connectivity.state")
+   // nil until the monitor reports its first path, shortly after it starts.
+   // `monitor.currentPath` is no substitute: until then, it is an empty path
+   // reported as unsatisfied.
    private var latestPath: NWPath?
-   private let firstPathGroup = DispatchGroup()
-   private var hasReceivedFirstPath = false
-
-   // Upper bound on how long an early command waits for the
-   // initial NWPathMonitor update before falling back to monitor.currentPath.
-   private static let firstPathTimeout: DispatchTimeInterval = .milliseconds(200)
 
    override init() {
       super.init()
-      firstPathGroup.enter()
       monitor.pathUpdateHandler = { [weak self] path in
          guard let self else { return }
          self.stateQueue.async {
             self.latestPath = path
-            if !self.hasReceivedFirstPath {
-               self.hasReceivedFirstPath = true
-               self.firstPathGroup.leave()
-            }
          }
       }
       monitor.start(queue: monitorQueue)
@@ -47,9 +48,14 @@ class ConnectivityPlugin: Plugin {
       monitor.cancel()
    }
 
-   /// Returns the current network connection status.
+   /// Returns the current network connection status. Before the monitor
+   /// reports its first path, rejects with the code `notYetKnownCode`.
    @objc public func connectionStatus(_ invoke: Invoke) throws {
-      let path = resolveCurrentPath()
+      guard let path = knownPath() else {
+         invoke.reject(Self.statusNotYetKnownMessage, code: Self.notYetKnownCode)
+         return
+      }
+
       let connectionType = Self.resolveConnectionType(path)
       let connected = path.status == .satisfied
 
@@ -64,8 +70,14 @@ class ConnectivityPlugin: Plugin {
    }
 
    /// Returns the transport classes available to the current network path.
+   /// Before the monitor reports its first path, rejects with the code
+   /// `notYetKnownCode`.
    @objc public func supportedConnectionTypes(_ invoke: Invoke) throws {
-      let path = resolveCurrentPath()
+      guard let path = knownPath() else {
+         invoke.reject(Self.supportedTypesNotYetKnownMessage, code: Self.notYetKnownCode)
+         return
+      }
+
       let availableInterfaces = path.availableInterfaces
       let supportedTypes = path.status == .satisfied
          ? IosConnectivityMapper.supportedConnectionTypes(
@@ -78,17 +90,8 @@ class ConnectivityPlugin: Plugin {
       invoke.resolve(SupportedConnectionTypesPayload(value: supportedTypes))
    }
 
-   // The first pathUpdateHandler callback is delivered asynchronously after
-   // start(), so on an early call latestPath may still be nil. Briefly wait
-   // for that first update rather than immediately falling back to
-   // `monitor.currentPath`, which may report `.requiresConnection` in that
-   // window and under-report connectivity. The wait is bounded so the
-   // calling thread never blocks indefinitely.
-   private func resolveCurrentPath() -> NWPath {
-      if stateQueue.sync(execute: { latestPath }) == nil {
-         _ = firstPathGroup.wait(timeout: .now() + Self.firstPathTimeout)
-      }
-      return stateQueue.sync { latestPath } ?? monitor.currentPath
+   private func knownPath() -> NWPath? {
+      stateQueue.sync { latestPath }
    }
 
    // Adapter over `IosConnectivityMapper`
