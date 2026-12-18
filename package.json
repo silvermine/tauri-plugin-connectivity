@@ -32,7 +32,8 @@
       "test:rust": "cargo test --workspace --lib",
       "type-check:ts": "tsc -b --pretty",
       "type-check": "run-p type-check:ts",
-      "standards": "npm run eslint && npm run type-check && npm run markdownlint && npm run rust:lint && npm run commitlint && npm run check-node-version",
+      "standards:js": "npm run eslint && npm run type-check && npm run markdownlint && npm run check-node-version",
+      "standards": "npm run standards:js && npm run rust:lint && npm run commitlint",
       "tauri": "tauri"
    },
    "author": "Jeremy Thomerson",

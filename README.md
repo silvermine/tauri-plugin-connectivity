@@ -358,8 +358,29 @@ guidelines. Key standards include:
 npm run standards
 ```
 
-Rust dependencies are checked with cargo-deny on every push and pull request. The example
-app has its own lockfile and is not checked. Run the same check locally:
+### Continuous Integration
+
+[CI](.github/workflows/ci.yml) runs on every push and on pull requests targeting `master`.
+The `Continuous Integration` check requires every job below to succeed.
+
+| Job | What it checks |
+| --- | --- |
+| Checks | Workflow syntax, JS standards and tests, Rust formatting, and commit messages |
+| Rust | Workspace Clippy and library tests on Linux, Windows, and macOS, plus a default-feature check on Linux |
+| Android | Kotlin unit tests, Rust plugin build to generate the Tauri API, and Gradle AAR assembly |
+| iOS | Swift tests for ConnectivityCore and an ARM64 iOS Rust check for the plugin |
+| Cargo Deny | Rust dependency policy against the committed workspace lockfile |
+
+To reproduce the language checks locally, use the Node version in `.nvmrc` and
+Rust toolchain in `rust-toolchain.toml`. Run `npm ci`, `npm run standards`, and
+`npm test`. The Linux Rust tests also need `dbus-daemon`. Failed Android jobs
+retain available Gradle reports for seven days.
+
+### Dependency Policy
+
+Cargo Deny runs in CI and separately every Monday at 06:23 UTC on the default branch.
+The example app has its own lockfile and is outside the workspace audit.
+Run the same check locally with these commands.
 
 ```bash
 cargo install cargo-deny@0.20.2 --locked
