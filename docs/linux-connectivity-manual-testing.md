@@ -11,6 +11,11 @@ The Linux implementation has two runtime paths:
      `/sys/class/net`. This path is used when the system bus is unavailable,
      NetworkManager is not running, or a NetworkManager query fails.
 
+`captivePortal` is `true` only when NetworkManager reports `portal`. It is
+`null` when NetworkManager connectivity is `unknown`, when NetworkManager's
+connectivity check is disabled, and on the passive fallback, and `false`
+otherwise. The examples leave it out except in the captive portal scenario.
+
 ## Reference Links
 
 | Item | Link |
@@ -25,7 +30,7 @@ The Linux implementation has two runtime paths:
 
 ## Scenario Coverage
 
-All scenarios below were manually tested except the ModemManager scenarios.
+The Status column shows which scenarios were tested manually.
 
 | Scenario | Environment | Status | Expected result |
 | -------- | ----------- | ------ | --------------- |
@@ -37,8 +42,8 @@ All scenarios below were manually tested except the ModemManager scenarios.
 | Virtual cable disconnected | VirtualBox VM | Tested | disconnected |
 | Local-only `none` | VirtualBox host-only adapter | Tested | disconnected |
 | NetworkManager limited | VirtualBox host-only adapter | Tested | `connected: true`, `constrained: true` |
-| Captive portal | NetworkManager fake portal check | Tested | `connected: true`, `constrained: true` |
-| Connectivity `unknown` fallback | NetworkManager config override | Tested | falls back to `State` |
+| Captive portal | NetworkManager fake portal check | Not tested with `captivePortal` | `connected: true`, `constrained: false`, `captivePortal: true` |
+| Connectivity check disabled | NetworkManager config override | Not tested with `captivePortal` | `connected: true`, `captivePortal: null` |
 | Wi-Fi unmetered and metered | Physical Wi-Fi or USB Wi-Fi pass-through | Tested | `connectionType: "wifi"` |
 | Unknown transport | VM or uncommon primary interface | Tested | `connectionType: "unknown"` |
 | Cellular modem | ModemManager and WWAN hardware | Not tested | `connectionType: "cellular"` |
@@ -52,10 +57,13 @@ On Linux, `metered: true` always implies `constrained: true` because constrained
 is derived as:
 
 ```text
-constrained = network_manager_connectivity_is_portal_or_limited
+constrained = network_manager_connectivity_is_limited
    || network_manager_device_is_metered
    || modem_manager_reports_roaming
 ```
+
+A NetworkManager `portal` state sets `captivePortal: true` and does not set
+`constrained`.
 
 The passive fallback reports `metered: None` and `constrained: None` to Rust
 callers, and `null` for both fields to JavaScript callers, because kernel route
@@ -218,7 +226,8 @@ Important enum values used by the plugin:
 | Source | Value | Meaning in plugin |
 | ------ | ----- | ----------------- |
 | NetworkManager `Connectivity` | `4` | Connected |
-| NetworkManager `Connectivity` | `2`, `3` | Connected and constrained |
+| NetworkManager `Connectivity` | `2` | Connected, `captivePortal: true` |
+| NetworkManager `Connectivity` | `3` | Connected and constrained |
 | NetworkManager `Connectivity` | `1` | Disconnected |
 | NetworkManager `Connectivity` | `0` | Fall back to `State` |
 | NetworkManager `State` | `70` | Connected if connectivity is unknown |
@@ -700,14 +709,15 @@ cd examples/tauri-app
 WEBKIT_DISABLE_COMPOSITING_MODE=1 npm run dev
 ```
 
-If NetworkManager reports `portal`, the plugin should return connected and
-constrained:
+If NetworkManager reports `portal`, the plugin should return connected, with
+`captivePortal: true` and `constrained: false`:
 
 ```json
 {
    "connected": true,
    "metered": false,
-   "constrained": true,
+   "constrained": false,
+   "captivePortal": true,
    "connectionType": "ethernet"
 }
 ```
@@ -725,10 +735,12 @@ nmcli networking connectivity check
 Restore the VM's normal internet path by shutting it down and changing
 `Adapter 1` back to `NAT` or `Bridged Adapter`.
 
-## NetworkManager Unknown Connectivity
+## NetworkManager Connectivity Check Disabled
 
-This scenario covers the branch where `Connectivity` is `unknown` and the plugin
-falls back to NetworkManager `State`.
+This scenario covers a disabled NetworkManager connectivity check.
+NetworkManager then reports `Connectivity` as `FULL` with a default route, or
+`LIMITED` without one, not `unknown`. The D-Bus mock tests cover the `unknown`
+fallback to `State`.
 
 Create a temporary NetworkManager config:
 
@@ -755,12 +767,11 @@ busctl get-property \
    org.freedesktop.NetworkManager \
    /org/freedesktop/NetworkManager \
    org.freedesktop.NetworkManager \
-   State
+   ConnectivityCheckEnabled
 ```
 
-If `Connectivity` is `u 0` and `State` is `u 70`, expected response is connected
-with the active device details. If `State` is not `u 70`, expected response is
-disconnected.
+If `Connectivity` is `u 4` or `u 3` and `ConnectivityCheckEnabled` is
+`b false`, expected response is connected with `captivePortal: null`.
 
 Remove the temporary config after the scenario:
 

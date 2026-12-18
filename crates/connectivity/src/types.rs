@@ -72,8 +72,10 @@ impl ConnectionTypes {
 pub struct ConnectionStatus {
    /// Whether the device has an active network path.
    ///
-   /// A connected path can still be limited or not fully usable. Check
-   /// [`Self::constrained`] when the caller needs usable internet access.
+   /// A connected path can have no internet access, for example behind a captive
+   /// portal. [`Self::captive_portal`] shows a portal that the OS found, on the
+   /// platforms that report one. No field confirms internet access, so use the
+   /// result of the first request.
    pub connected: bool,
 
    /// Whether data usage is billed or limited (e.g. mobile data plans, capped
@@ -94,18 +96,36 @@ pub struct ConnectionStatus {
    /// backend cannot determine the constraint state.
    ///
    /// Platform mapping:
-   /// - **Windows:** `ConstrainedInternetAccess`, `ApproachingDataLimit`,
-   ///   `OverDataLimit`, `Roaming`, or `BackgroundDataUsageRestricted`;
-   ///   this is computed independently of `metered`, so unknown cost alone does
-   ///   not make the constraint state unknown
-   /// - **Linux:** NetworkManager `Connectivity` is `PORTAL` or `LIMITED`,
-   ///   primary device is metered, or ModemManager reports cellular roaming;
+   /// - **Windows:** `ApproachingDataLimit`, `OverDataLimit`, `Roaming`, or
+   ///   `BackgroundDataUsageRestricted`; this is computed independently of
+   ///   `metered`, so unknown cost alone does not make the constraint state
+   ///   unknown
+   /// - **Linux:** NetworkManager `Connectivity` is `LIMITED`, primary device is
+   ///   metered, or ModemManager reports cellular roaming;
    ///   unknown or unavailable source signals and passive fallback can return
    ///   [`None`]
    /// - **iOS:** `NWPath.isConstrained` (Low Data Mode)
    /// - **Android:** `RESTRICT_BACKGROUND_STATUS_ENABLED` (Data Saver, or the
    ///   app's background data turned off) on a metered active network
    pub constrained: Option<bool>,
+
+   /// Whether the OS found a captive portal on the active network, or [`None`]
+   /// when the platform does not report portals or cannot tell. A disconnected
+   /// status reports `false` on every platform.
+   ///
+   /// The value comes from the OS check of the active network only. It does not
+   /// show a portal on another network, for example Wi-Fi while cellular is the
+   /// default. A proxy that changes plain HTTP can make the OS report a portal on
+   /// a network that works.
+   ///
+   /// Platform mapping:
+   /// - **Windows:** `NetworkConnectivityLevel::ConstrainedInternetAccess`
+   /// - **Linux:** NetworkManager `Connectivity` is `PORTAL`; `FULL` and `LIMITED`
+   ///   return `false` when `ConnectivityCheckEnabled` is true; otherwise, and
+   ///   for `UNKNOWN` and passive fallback, [`None`]
+   /// - **Android:** `NET_CAPABILITY_CAPTIVE_PORTAL`
+   /// - **iOS and macOS:** [`None`] while connected (no public signal)
+   pub captive_portal: Option<bool>,
 
    /// The physical or logical transport used to connect to the network.
    pub connection_type: ConnectionType,
@@ -118,6 +138,7 @@ impl ConnectionStatus {
          connected: false,
          metered: Some(false),
          constrained: Some(false),
+         captive_portal: Some(false),
          connection_type: ConnectionType::Unknown,
       }
    }
@@ -134,6 +155,7 @@ mod tests {
          connected: true,
          metered: Some(true),
          constrained: Some(false),
+         captive_portal: Some(true),
          connection_type: ConnectionType::Cellular,
       };
       let json = serde_json::to_value(&status).unwrap();
@@ -141,6 +163,7 @@ mod tests {
       assert_eq!(json["connected"], true);
       assert_eq!(json["metered"], true);
       assert_eq!(json["constrained"], false);
+      assert_eq!(json["captivePortal"], true);
       assert_eq!(json["connectionType"], "cellular");
    }
 
@@ -156,14 +179,24 @@ mod tests {
 
    #[test]
    fn deserializes_connection_status() {
-      let json =
-         r#"{"connected":true,"metered":false,"constrained":false,"connectionType":"wifi"}"#;
+      let json = r#"{"connected":true,"metered":false,"constrained":false,"captivePortal":true,"connectionType":"wifi"}"#;
       let status: ConnectionStatus = serde_json::from_str(json).unwrap();
 
       assert!(status.connected);
       assert_eq!(status.metered, Some(false));
       assert_eq!(status.constrained, Some(false));
+      assert_eq!(status.captive_portal, Some(true));
       assert_eq!(status.connection_type, ConnectionType::Wifi);
+   }
+
+   #[test]
+   fn deserializes_missing_captive_portal_as_none() {
+      // iOS does not send `captivePortal` while connected.
+      let json =
+         r#"{"connected":true,"metered":false,"constrained":false,"connectionType":"wifi"}"#;
+      let status: ConnectionStatus = serde_json::from_str(json).unwrap();
+
+      assert_eq!(status.captive_portal, None);
    }
 
    #[rstest]
@@ -183,6 +216,7 @@ mod tests {
       assert!(!status.connected);
       assert_eq!(status.metered, Some(false));
       assert_eq!(status.constrained, Some(false));
+      assert_eq!(status.captive_portal, Some(false));
       assert_eq!(status.connection_type, ConnectionType::Unknown);
    }
 
@@ -192,12 +226,14 @@ mod tests {
          connected: true,
          metered: None,
          constrained: None,
+         captive_portal: None,
          connection_type: ConnectionType::Ethernet,
       };
       let json = serde_json::to_value(&status).unwrap();
 
       assert!(json["metered"].is_null());
       assert!(json["constrained"].is_null());
+      assert!(json["captivePortal"].is_null());
    }
 
    #[rstest]

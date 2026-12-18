@@ -7,6 +7,9 @@ path update. It reports connected only for a satisfied path, derives metered
 and constrained flags from that path, and uses the first interface in Apple's
 preference order as `connectionType`.
 
+macOS has no public captive portal signal, so `captivePortal` is `null` while
+connected and `false` when disconnected. The examples below leave it out.
+
 `supportedConnectionTypes()` enumerates the interfaces available to the current
 satisfied path. It does not inventory inactive network hardware. Before the
 first monitor update, and whenever the path is disconnected, it returns an

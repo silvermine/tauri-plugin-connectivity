@@ -123,10 +123,8 @@ pub(crate) fn connection_status() -> Result<ConnectionStatus> {
       .NetworkCostType()
       .inspect_err(|error| warn!(%error, "failed to query Windows network cost type"))?;
 
-   let constrained = is_constrained_connectivity(connectivity_level)
-      || is_constrained_cost(&connection_cost).inspect_err(
-         |error| warn!(%error, "failed to query Windows constrained connection flags"),
-      )?;
+   let constrained = is_constrained_cost(&connection_cost)
+      .inspect_err(|error| warn!(%error, "failed to query Windows constrained connection flags"))?;
 
    let connection_type = resolve_connection_type(&profile)
       .inspect_err(|error| warn!(%error, "failed to resolve Windows connection type"))?;
@@ -135,12 +133,14 @@ pub(crate) fn connection_status() -> Result<ConnectionStatus> {
       connected: true,
       metered: metered_status(cost_type),
       constrained: Some(constrained),
+      captive_portal: Some(is_captive_portal(connectivity_level)),
       connection_type,
    };
 
    debug!(
       ?cost_type,
       constrained = ?status.constrained,
+      captive_portal = ?status.captive_portal,
       connection_type = ?status.connection_type,
       metered = ?status.metered,
       "resolved Windows connection status"
@@ -176,8 +176,8 @@ fn is_missing_profile_error(error: &windows::core::Error) -> bool {
 ///
 /// The returned [`ConnectionProfile`](https://learn.microsoft.com/en-us/uwp/api/windows.networking.connectivity.connectionprofile?view=winrt-28000)
 /// can still represent local-only or constrained access. The plugin reports
-/// constrained internet access as connected but constrained so captive portal
-/// and similar limited-internet cases do not look fully offline.
+/// constrained internet access as connected, with `captive_portal` set, so a
+/// captive portal does not look offline.
 ///
 /// Microsoft also notes that connectivity level is only a hint and apps should
 /// re-check at the decision point rather than assume earlier results.
@@ -213,9 +213,9 @@ fn is_constrained_cost(connection_cost: &ConnectionCost) -> Result<bool> {
       || connection_cost.BackgroundDataUsageRestricted()?)
 }
 
-/// Windows reports captive portal and similar limited-internet cases through
+/// Windows reports a captive portal as
 /// [`NetworkConnectivityLevel::ConstrainedInternetAccess`].
-fn is_constrained_connectivity(connectivity_level: NetworkConnectivityLevel) -> bool {
+fn is_captive_portal(connectivity_level: NetworkConnectivityLevel) -> bool {
    connectivity_level == NetworkConnectivityLevel::ConstrainedInternetAccess
 }
 
@@ -435,11 +435,11 @@ mod tests {
    #[rstest]
    #[case::constrained_internet_access(NetworkConnectivityLevel::ConstrainedInternetAccess, true)]
    #[case::internet_access(NetworkConnectivityLevel::InternetAccess, false)]
-   fn treats_constrained_internet_access_as_constrained(
+   fn treats_constrained_internet_access_as_captive_portal(
       #[case] connectivity_level: NetworkConnectivityLevel,
       #[case] expected: bool,
    ) {
-      assert_eq!(is_constrained_connectivity(connectivity_level), expected);
+      assert_eq!(is_captive_portal(connectivity_level), expected);
    }
 
    #[rstest]

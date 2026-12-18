@@ -10,6 +10,9 @@ network path. It reports connected when the latest `NWPath` has status
 `IosConnectivityMapper` seam (wifi → ethernet → cellular → unknown), which is
 unit tested in the `ios/ConnectivityCore` package.
 
+iOS has no public captive portal signal, so `captivePortal` is `null` while
+connected and `false` when disconnected. The examples below leave it out.
+
 ## Automated Tests
 
 The connection-type mapping has unit tests that run without a device or

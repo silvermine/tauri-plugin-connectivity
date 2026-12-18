@@ -34,6 +34,7 @@ class Connectivity(context: Context) {
          capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
          hasTemporarilyNotMetered
       )
+      val captivePortal = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
       val status = NativeConnectionStatus(
          connected = true,
          metered = metered,
@@ -41,6 +42,7 @@ class Connectivity(context: Context) {
             isBackgroundRestricted(manager),
             metered
          ),
+         captivePortal = captivePortal,
          connectionType = AndroidConnectivityMapper.connectionType(
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
@@ -111,6 +113,7 @@ data class NativeConnectionStatus(
    val connected: Boolean,
    val metered: Boolean,
    val constrained: Boolean,
+   val captivePortal: Boolean,
    val connectionType: ConnectionType
 ) {
    fun toJSObject(): JSObject {
@@ -119,6 +122,7 @@ data class NativeConnectionStatus(
       status.put("connected", connected)
       status.put("metered", metered)
       status.put("constrained", constrained)
+      status.put("captivePortal", captivePortal)
       status.put("connectionType", connectionType.serializedName)
 
       return status
@@ -130,6 +134,7 @@ data class NativeConnectionStatus(
             connected = false,
             metered = false,
             constrained = false,
+            captivePortal = false,
             connectionType = ConnectionType.UNKNOWN
          )
       }

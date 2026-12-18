@@ -16,7 +16,14 @@ export type ConnectionType = 'wifi' | 'ethernet' | 'cellular' | 'unknown';
  */
 export interface ConnectionStatus {
 
-   /** Whether the device has an active network path. */
+   /**
+    * Whether the device has an active network path.
+    *
+    * A connected path can have no internet access, for example behind a captive
+    * portal. `captivePortal` shows a portal that the OS found, on the platforms
+    * that report one. No field confirms internet access, so use the result of
+    * the first request.
+    */
    connected: boolean;
 
    /**
@@ -39,9 +46,9 @@ export interface ConnectionStatus {
     * platform cannot determine the constraint state.
     *
     * Platform mapping:
-    * - **Windows:** `ConstrainedInternetAccess`, `ApproachingDataLimit`,
-    *   `OverDataLimit`, `Roaming`, or `BackgroundDataUsageRestricted`
-    * - **Linux:** NetworkManager `Connectivity` is `PORTAL` or `LIMITED`,
+    * - **Windows:** `ApproachingDataLimit`, `OverDataLimit`, `Roaming`, or
+    *   `BackgroundDataUsageRestricted`
+    * - **Linux:** NetworkManager `Connectivity` is `LIMITED`,
     *   primary device is metered, or ModemManager reports cellular roaming;
     *   unknown values and the passive fallback can return `null`
     * - **iOS:** `NWPath.isConstrained` (Low Data Mode)
@@ -49,6 +56,26 @@ export interface ConnectionStatus {
     *   app's background data turned off) on a metered active network
     */
    constrained: boolean | null;
+
+   /**
+    * Whether the OS found a captive portal on the active network, or `null`
+    * when the platform does not report portals or cannot tell. A disconnected
+    * status reports `false` on every platform.
+    *
+    * The value comes from the OS check of the active network only. It does not
+    * show a portal on another network, for example Wi-Fi while cellular is the
+    * default. A proxy that changes plain HTTP can make the OS report a portal on
+    * a network that works.
+    *
+    * Platform mapping:
+    * - **Windows:** `NetworkConnectivityLevel` is `ConstrainedInternetAccess`
+    * - **Linux:** NetworkManager `Connectivity` is `PORTAL`; `FULL` and
+    *   `LIMITED` return `false` when `ConnectivityCheckEnabled` is true;
+    *   otherwise, and for `UNKNOWN` and the passive fallback, `null`
+    * - **Android:** `NET_CAPABILITY_CAPTIVE_PORTAL`
+    * - **iOS and macOS:** `null` while connected (no public signal)
+    */
+   captivePortal: boolean | null;
 
    /**
     * The physical or logical transport used to connect to the network. When

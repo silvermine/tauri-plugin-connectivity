@@ -75,6 +75,10 @@ function renderSnapshot(snapshot: ConnectivitySnapshot): void {
                   <dt>Constrained</dt>
                   <dd>${snapshot.status.constrained}</dd>
                </div>
+               <div>
+                  <dt>Captive Portal</dt>
+                  <dd>${snapshot.status.captivePortal}</dd>
+               </div>
             </dl>
             <section class="supported-section" aria-labelledby="supported-heading">
                <h2 id="supported-heading">Supported Connection Types</h2>
