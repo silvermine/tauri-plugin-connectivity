@@ -91,8 +91,9 @@ toolchain):
 swift test --package-path ios/ConnectivityCore
 ```
 
-Run the Kotlin tests for the Android connectivity mapper (requires JDK 17+,
-Gradle 9.6+ via the repo wrapper, and the Android SDK):
+Run the Kotlin tests for the Android connectivity mapper and default network
+tracker (requires JDK 17+, Gradle 9.6+ via the repo wrapper, and the Android
+SDK):
 
 ```bash
 cd android && ./gradlew :lib:test
@@ -111,10 +112,10 @@ Before releasing a version that bumps `compileSdk`, complete the **Android 17
 [Android Connectivity Manual Testing](docs/android-connectivity-manual-testing.md)
 on a device or emulator (not run in CI).
 
-The Swift and Kotlin tests cover the platform mapping logic, which lives in
-modules that do not depend on the Tauri mobile APIs
-(`ios/ConnectivityCore` and `android/lib`) so the suites can run without an
-emulator, a simulator, or a Tauri app build.
+The Swift and Kotlin tests cover the platform mapping logic and, on Android,
+the default network tracking, which live in modules that do not depend on the
+Tauri mobile APIs (`ios/ConnectivityCore` and `android/lib`) so the suites can
+run without an emulator, a simulator, or a Tauri app build.
 
 ### Manual Linux scenario testing
 

@@ -2,9 +2,10 @@ plugins {
     id("org.jetbrains.kotlin.jvm")
 }
 
-// Pure connectivity mapping, isolated from the plugin module — that module
-// depends on the Android framework and the Tauri Android API, neither of which
-// is available when running unit tests on the JVM.
+// Pure connectivity mapping and default network tracking, isolated from
+// the plugin module — that module depends on the Android framework and the
+// Tauri Android API, neither of which is available when running unit tests
+// on the JVM.
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
