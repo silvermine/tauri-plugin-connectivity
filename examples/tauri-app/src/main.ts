@@ -1,5 +1,6 @@
 import {
    connectionStatus,
+   isNotYetKnown,
    supportedConnectionTypes,
    type ConnectionStatus,
    type ConnectionType,
@@ -25,11 +26,17 @@ function renderLoading(): void {
 }
 
 function renderError(error: unknown): void {
+   // On macOS and iOS, a query made right after start, before the platform reports its
+   // first network path, has no status to return yet.
+   const summary = isNotYetKnown(error)
+      ? '<p>The connection status is not known yet.</p>'
+      : '<p class="error">Failed to query connectivity details.</p>';
+
    document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
       <main class="page">
          <section class="panel">
             <h1>Tauri Plugin Connectivity</h1>
-            <p class="error">Failed to query connectivity details.</p>
+            ${summary}
             <pre id="error-details"></pre>
             <button id="refresh" type="button">Try again</button>
          </section>
@@ -49,8 +56,13 @@ function renderSnapshot(snapshot: ConnectivitySnapshot): void {
             return `<li>${connectionType}</li>`;
          })
          .join('') || '<li class="muted">none reported</li>';
+   // On macOS and iOS, the first network path can arrive between the two queries, so the
+   // supported types can be not known yet while the status is.
+   const supportedTypesErrorClass = isNotYetKnown(snapshot.supportedConnectionTypesError)
+      ? ''
+      : ' class="error"';
    const supportedTypesError = snapshot.supportedConnectionTypesError
-      ? '<p id="supported-types-error" class="error"></p>'
+      ? `<p id="supported-types-error"${supportedTypesErrorClass}></p>`
       : '';
 
    document.querySelector<HTMLDivElement>('#app')!.innerHTML = `

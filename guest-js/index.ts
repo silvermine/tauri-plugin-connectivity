@@ -1,5 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 
+// The `Display` texts of `Error::NotYetKnown` and
+// `Error::SupportedConnectionTypesNotYetKnown` in the `connectivity` crate. A Rust
+// test checks that they match.
+const NOT_YET_KNOWN_MESSAGES: readonly string[] = [
+   'connection status is not known yet',
+   'supported connection types are not known yet',
+];
+
 /**
  * Describes the physical or logical transport used to connect to the network.
  *
@@ -88,9 +96,12 @@ export interface ConnectionStatus {
  * Returns the current network connection status.
  *
  * @returns A promise that resolves with the current {@link ConnectionStatus}.
- * @throws Rejects with a string error when the platform is unsupported or when
- * native status detection fails. Unsupported platforms use the message
- * `connection status detection is not supported on this platform`; backend
+ * @throws Rejects with a string error when the platform is unsupported, when the
+ * status is not known yet, or when native status detection fails. Unsupported
+ * platforms use the message
+ * `connection status detection is not supported on this platform`. On macOS and
+ * iOS, a call made before the platform reports its first network path uses
+ * `connection status is not known yet` (see {@link isNotYetKnown}). Backend
  * failures use `connection status detection failed: ...` or
  * `connection status detection failed with native error code <code>: ...`.
  */
@@ -112,14 +123,30 @@ export async function connectionStatus(): Promise<ConnectionStatus> {
  * On Android, transports not declared as `PackageManager` system features are
  * reported only while currently active.
  *
- * @throws Rejects with a string error when the platform is unsupported or when
- * native transport detection fails. Unsupported platforms use the message
- * `supported connection type detection is not supported on this platform`;
- * backend failures use `supported connection type detection failed: ...` or
+ * @throws Rejects with a string error when the platform is unsupported, when the
+ * transports are not known yet, or when native transport detection fails.
+ * Unsupported platforms use the message
+ * `supported connection type detection is not supported on this platform`. On
+ * macOS and iOS, a call made before the platform reports its first network path
+ * uses `supported connection types are not known yet` (see {@link isNotYetKnown}).
+ * Backend failures use `supported connection type detection failed: ...` or
  * `supported connection type detection failed with native error code <code>: ...`.
  */
 export async function supportedConnectionTypes(): Promise<Exclude<ConnectionType, 'unknown'>[]> {
    return invoke<Exclude<ConnectionType, 'unknown'>[]>(
       'plugin:connectivity|supported_connection_types'
    );
+}
+
+/**
+ * Returns whether `error`, a rejection of {@link connectionStatus} or
+ * {@link supportedConnectionTypes}, means that the platform has not reported a network
+ * path yet. A later call can succeed. Only macOS and iOS reject this way, right after
+ * the app starts.
+ *
+ * @param error - the rejection reason to check
+ * @returns `true` when `error` is one of the "not known yet" messages
+ */
+export function isNotYetKnown(error: unknown): boolean {
+   return typeof error === 'string' && NOT_YET_KNOWN_MESSAGES.includes(error);
 }

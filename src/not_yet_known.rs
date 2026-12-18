@@ -1,5 +1,5 @@
-//! The "not known yet" answers that Rust and the iOS plugin share, and the
-//! errors that native rejections map to.
+//! The "not known yet" answers that Rust, the guest-js binding and the iOS
+//! plugin share, and the errors that native rejections map to.
 
 /// The code of a native rejection that means the platform has not reported a
 /// network path yet. The iOS plugin rejects with it.
@@ -47,6 +47,7 @@ mod tests {
    use crate::Error;
    use rstest::rstest;
 
+   const GUEST_JS: &str = include_str!("../guest-js/index.ts");
    const IOS_PLUGIN: &str = include_str!("../ios/Sources/ConnectivityPlugin.swift");
 
    type ErrorOfRejection = fn(Option<&str>, String) -> Error;
@@ -93,6 +94,13 @@ mod tests {
 
       // `Error` does not implement `PartialEq`.
       assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+   }
+
+   #[rstest]
+   #[case::status(Error::NotYetKnown)]
+   #[case::supported_connection_types(Error::SupportedConnectionTypesNotYetKnown)]
+   fn the_guest_js_recognizes_each_not_yet_known_text(#[case] error: Error) {
+      assert!(GUEST_JS.contains(&format!("'{error}'")));
    }
 
    #[rstest]

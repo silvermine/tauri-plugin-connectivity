@@ -1,6 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
-import { connectionStatus, ConnectionStatus, supportedConnectionTypes } from './index';
+import {
+   connectionStatus,
+   ConnectionStatus,
+   isNotYetKnown,
+   supportedConnectionTypes,
+} from './index';
 
 let lastCmd = '';
 
@@ -164,5 +169,33 @@ describe('supportedConnectionTypes', () => {
       mockIPC(() => { throw new Error('unsupported'); });
 
       await expect(supportedConnectionTypes()).rejects.toThrow('unsupported');
+   });
+});
+
+const NOT_YET_KNOWN_STATUS = 'connection status is not known yet';
+
+const NOT_YET_KNOWN_SUPPORTED_TYPES = 'supported connection types are not known yet';
+
+describe('isNotYetKnown', () => {
+   it.each([
+      [ 'connectionStatus', connectionStatus, NOT_YET_KNOWN_STATUS ],
+      [ 'supportedConnectionTypes', supportedConnectionTypes, NOT_YET_KNOWN_SUPPORTED_TYPES ],
+   ])('recognizes the rejection of %s before the first status', async (_label, query, message) => {
+      mockIPC(() => { return Promise.reject(message); });
+
+      await expect(query()).rejects.toSatisfy(isNotYetKnown);
+   });
+
+   it.each([
+      [ 'an unsupported platform', 'connection status detection is not supported on this platform' ],
+      [ 'a status detection failure', 'connection status detection failed: backend unavailable' ],
+      [ 'a supported types detection failure', 'supported connection type detection failed: backend unavailable' ],
+      [ 'a message that only contains it', `${NOT_YET_KNOWN_STATUS}: backend unavailable` ],
+      [ 'an Error with the message', new Error(NOT_YET_KNOWN_STATUS) ],
+      [ 'an object with the message', { message: NOT_YET_KNOWN_STATUS } ],
+      [ 'null', null ],
+      [ 'undefined', undefined ],
+   ])('does not recognize %s', (_label, error) => {
+      expect(isNotYetKnown(error)).toBe(false);
    });
 });

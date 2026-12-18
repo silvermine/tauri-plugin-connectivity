@@ -35,6 +35,8 @@ impl fmt::Display for Error {
          Self::Unsupported => {
             formatter.write_str("connection status detection is not supported on this platform")
          }
+         // The plugin's JavaScript `isNotYetKnown()` matches this text exactly. A
+         // plugin test checks that the two are equal.
          Self::NotYetKnown => formatter.write_str("connection status is not known yet"),
          Self::DetectionFailed {
             message,
@@ -53,6 +55,8 @@ impl fmt::Display for Error {
          }
          Self::SupportedConnectionTypesUnsupported => formatter
             .write_str("supported connection type detection is not supported on this platform"),
+         // The plugin's JavaScript `isNotYetKnown()` matches this text exactly. A
+         // plugin test checks that the two are equal.
          Self::SupportedConnectionTypesNotYetKnown => {
             formatter.write_str("supported connection types are not known yet")
          }
