@@ -5,8 +5,12 @@ Manual Android scenarios for exercising the native Android backend under
 
 The Android implementation uses `ConnectivityManager.activeNetwork` and
 `NetworkCapabilities` to read the current default network. It reports connected
-when the active network has `NET_CAPABILITY_INTERNET`; networks without
-`NET_CAPABILITY_VALIDATED`, such as captive portals, are reported as constrained.
+when the active network has `NET_CAPABILITY_INTERNET`. A network without
+`NET_CAPABILITY_VALIDATED` is not reported as constrained, because Android also
+drops that capability on networks that carry traffic. A captive portal that
+Android detects is reported as `captivePortal: true` from
+`NET_CAPABILITY_CAPTIVE_PORTAL`. The examples show `captivePortal` only in the
+scenarios that test it.
 
 ## Reference Links
 
@@ -38,7 +42,8 @@ when the active network has `NET_CAPABILITY_INTERNET`; networks without
 | Wi-Fi connected | Tested | `connected: true`, `connectionType: "wifi"` |
 | Cellular connected | Tested | `connected: true`, `connectionType: "cellular"` |
 | Airplane mode | Tested | disconnected |
-| Captive portal / unvalidated network | Not tested | `connected: true`, `constrained: true` |
+| Unvalidated cellular network | Tested (API 37 emulator) | `connected: true`, `constrained: false`, `captivePortal: false` |
+| Captive portal | Tested (API 37 emulator, fake portal) | `connected: true`, `constrained: false`, `captivePortal: true` |
 | Data Saver on metered network | Tested | `metered: true`, `constrained: true` |
 | Data Saver on unmetered network | Not tested | `metered: false`, `constrained: false` |
 | Metered Wi-Fi | Tested | `metered: true` if Android marks the network metered |
@@ -259,24 +264,63 @@ Expected response:
 
 If Android marks the Wi-Fi network as metered, `metered` can be `true`.
 
-### Captive Portal Or Unvalidated Network
+### Unvalidated Network
 
-1. Connect to a Wi-Fi network with a captive portal.
-2. Do not complete the captive portal sign-in.
-3. Run or refresh the example app.
+1. Disconnect Wi-Fi with `adb shell svc wifi disable`.
+2. Point Android's connectivity check at an address that does not respond. Run
+   `adb shell settings put global <key> http://10.0.2.2:9/generate_204` for
+   each of `captive_portal_http_url`, `captive_portal_https_url`,
+   `captive_portal_fallback_url` and `captive_portal_other_fallback_urls`.
+3. Restart mobile data with `adb shell svc data disable` and
+   `adb shell svc data enable`.
+4. Confirm that `adb shell dumpsys connectivity` shows the cellular network
+   without `VALIDATED`. The status bar shows "!" next to the signal bars.
+5. Run or refresh the example app.
 
 Expected response:
 
 ```json
 {
    "connected": true,
-   "constrained": true,
-   "connectionType": "wifi"
+   "metered": true,
+   "constrained": false,
+   "captivePortal": false,
+   "connectionType": "cellular"
 }
 ```
 
-The `metered` field should continue to reflect Android's active network
-capabilities.
+Restore the connectivity check with `adb shell settings delete global <key>`
+for each key, then restart mobile data. Then run `adb shell svc wifi enable`.
+
+### Captive Portal
+
+Use the steps for an unvalidated network, but point the HTTP keys at a server
+that answers every request with HTTP 302. `10.0.2.2` is the emulator's alias for
+the host.
+
+1. On the host, run a server on port 8765 that answers every `GET` with a 302
+   redirect.
+2. Set `captive_portal_http_url`, `captive_portal_fallback_url` and
+   `captive_portal_other_fallback_urls` to `http://10.0.2.2:8765/generate_204`.
+   Set `captive_portal_https_url` to `https://10.0.2.2:9/generate_204`.
+3. Restart mobile data.
+4. Confirm that `adb shell dumpsys connectivity` shows the cellular network with
+   `CAPTIVE_PORTAL`.
+5. Run or refresh the example app.
+
+Expected response:
+
+```json
+{
+   "connected": true,
+   "metered": true,
+   "constrained": false,
+   "captivePortal": true,
+   "connectionType": "cellular"
+}
+```
+
+Restore the keys and Wi-Fi as for an unvalidated network.
 
 ### Cellular Connected
 

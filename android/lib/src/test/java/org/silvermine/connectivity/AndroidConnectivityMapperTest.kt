@@ -49,28 +49,9 @@ class AndroidConnectivityMapperTest {
    }
 
    @Test
-   fun `test that unvalidated networks report constrained status`() {
-      assertTrue(
-         AndroidConnectivityMapper.isConstrained(
-            isValidated = false,
-            isBackgroundRestricted = false,
-            isMetered = false
-         )
-      )
-      assertTrue(
-         AndroidConnectivityMapper.isConstrained(
-            isValidated = false,
-            isBackgroundRestricted = true,
-            isMetered = true
-         )
-      )
-   }
-
-   @Test
    fun `test that background restrictions constrain metered networks`() {
       assertTrue(
          AndroidConnectivityMapper.isConstrained(
-            isValidated = true,
             isBackgroundRestricted = true,
             isMetered = true
          )
@@ -81,7 +62,6 @@ class AndroidConnectivityMapperTest {
    fun `test that background restrictions do not constrain unmetered networks`() {
       assertFalse(
          AndroidConnectivityMapper.isConstrained(
-            isValidated = true,
             isBackgroundRestricted = true,
             isMetered = false
          )
@@ -92,14 +72,12 @@ class AndroidConnectivityMapperTest {
    fun `test that metered networks are unconstrained without background restrictions`() {
       assertFalse(
          AndroidConnectivityMapper.isConstrained(
-            isValidated = true,
             isBackgroundRestricted = false,
             isMetered = true
          )
       )
       assertFalse(
          AndroidConnectivityMapper.isConstrained(
-            isValidated = true,
             isBackgroundRestricted = false,
             isMetered = false
          )

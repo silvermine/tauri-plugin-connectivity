@@ -283,6 +283,7 @@ fn assemble_status(
       connected: true,
       metered: Some(metered),
       constrained: Some(constrained),
+      captive_portal: None,
       connection_type,
    }
 }
@@ -399,6 +400,7 @@ mod tests {
             connected: true,
             metered: Some(true),
             constrained: Some(true),
+            captive_portal: None,
             connection_type: ConnectionType::Cellular,
          }
       );

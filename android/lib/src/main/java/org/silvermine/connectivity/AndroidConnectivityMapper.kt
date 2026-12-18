@@ -16,14 +16,11 @@ object AndroidConnectivityMapper {
       return !hasNotMetered && !hasTemporarilyNotMetered
    }
 
-   fun isConstrained(
-      isValidated: Boolean,
-      isBackgroundRestricted: Boolean,
-      isMetered: Boolean
-   ): Boolean {
-      // Unvalidated networks include captive portals and other limited paths.
-      // Data Saver restricts background data only on metered networks.
-      return !isValidated || (isBackgroundRestricted && isMetered)
+   fun isConstrained(isBackgroundRestricted: Boolean, isMetered: Boolean): Boolean {
+      // Background data restrictions apply only to metered networks. This does not
+      // use `VALIDATED`, because Android removes it when its check fails, even on a
+      // network that works.
+      return isBackgroundRestricted && isMetered
    }
 
    fun connectionType(

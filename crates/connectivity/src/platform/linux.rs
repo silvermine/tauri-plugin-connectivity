@@ -277,9 +277,8 @@ async fn network_manager_connection_status(
    )
    .await?;
 
-   // `Connectivity` is a cached property. `FULL` maps to full connectivity,
-   // `PORTAL` and `LIMITED` map to connected but constrained, and `UNKNOWN`
-   // falls back to NM's broader networking state.
+   // `Connectivity` is a cached property. `FULL` and `PORTAL` are connected,
+   // `LIMITED` is connected and constrained, and `UNKNOWN` uses NM's `State`.
    let connectivity = manager.get_property::<u32>("Connectivity").await?;
    debug!(connectivity, "queried NetworkManager connectivity state");
 
@@ -315,10 +314,22 @@ async fn network_manager_connection_status(
       }
    };
 
+   // NM's `ConnectivityCheckEnabled` is true only when a check URI and interval
+   // are configured and the check is switched on. A failed read leaves the
+   // portal state unknown rather than failing the status call.
+   let connectivity_check_enabled = manager
+      .get_property::<bool>("ConnectivityCheckEnabled")
+      .await
+      .unwrap_or_else(|error| {
+         debug!(%error, "failed to read NetworkManager connectivity check state");
+         false
+      });
+
    Ok(ConnectionStatus {
       connected: true,
       metered: details.metered,
       constrained: constrained_status(connectivity_state, details.metered, details.roaming),
+      captive_portal: captive_portal_status(connectivity, connectivity_check_enabled),
       connection_type: details.connection_type,
    })
 }
@@ -611,6 +622,7 @@ fn fallback_connection_status_from_routes(
       connected: true,
       metered: None,
       constrained: None,
+      captive_portal: None,
       connection_type,
    };
 
@@ -625,10 +637,23 @@ fn fallback_connection_status_from_routes(
 
 fn map_connectivity(connectivity: u32) -> ConnectedState {
    match connectivity {
-      NM_CONNECTIVITY_FULL => ConnectedState::Connected,
-      NM_CONNECTIVITY_PORTAL | NM_CONNECTIVITY_LIMITED => ConnectedState::Constrained,
+      NM_CONNECTIVITY_FULL | NM_CONNECTIVITY_PORTAL => ConnectedState::Connected,
+      NM_CONNECTIVITY_LIMITED => ConnectedState::Constrained,
       NM_CONNECTIVITY_NONE => ConnectedState::Disconnected,
       _ => ConnectedState::Unknown,
+   }
+}
+
+/// Uses the raw `Connectivity` value, so `UNKNOWN` stays unknown after the
+/// `State` fallback.
+///
+/// With the check disabled, NM turns its fake result into an optimistic `FULL`
+/// or `LIMITED` without testing anything, so neither rules out a portal.
+fn captive_portal_status(connectivity: u32, connectivity_check_enabled: bool) -> Option<bool> {
+   match connectivity {
+      NM_CONNECTIVITY_PORTAL => Some(true),
+      NM_CONNECTIVITY_FULL | NM_CONNECTIVITY_LIMITED if connectivity_check_enabled => Some(false),
+      _ => None,
    }
 }
 
@@ -721,8 +746,8 @@ fn constrained_status(
    roaming: Option<bool>,
 ) -> Option<bool> {
    // NetworkManager does not expose a separate background-data policy signal.
-   // Treat an explicitly or guessed metered primary device as constrained so
-   // callers can avoid discretionary data use on Linux.
+   // Treat limited connectivity or an explicitly or guessed metered primary
+   // device as constrained so callers can avoid discretionary data use on Linux.
    let connectivity_constrained = match connectivity_state {
       ConnectedState::Constrained => Some(true),
       ConnectedState::Connected | ConnectedState::Disconnected => Some(false),
@@ -1013,12 +1038,29 @@ mod tests {
    #[rstest]
    #[case::full(NM_CONNECTIVITY_FULL, ConnectedState::Connected)]
    #[case::none(NM_CONNECTIVITY_NONE, ConnectedState::Disconnected)]
-   #[case::portal(NM_CONNECTIVITY_PORTAL, ConnectedState::Constrained)]
+   #[case::portal(NM_CONNECTIVITY_PORTAL, ConnectedState::Connected)]
    #[case::limited(NM_CONNECTIVITY_LIMITED, ConnectedState::Constrained)]
    #[case::unknown(NM_CONNECTIVITY_UNKNOWN, ConnectedState::Unknown)]
    #[case::unrecognized(99, ConnectedState::Unknown)]
    fn maps_connectivity_states(#[case] connectivity: u32, #[case] expected: ConnectedState) {
       assert_eq!(map_connectivity(connectivity), expected);
+   }
+
+   #[rstest]
+   #[case::full(NM_CONNECTIVITY_FULL, true, Some(false))]
+   #[case::portal(NM_CONNECTIVITY_PORTAL, true, Some(true))]
+   #[case::limited(NM_CONNECTIVITY_LIMITED, true, Some(false))]
+   #[case::unknown(NM_CONNECTIVITY_UNKNOWN, true, None)]
+   #[case::unrecognized(99, true, None)]
+   #[case::full_check_disabled(NM_CONNECTIVITY_FULL, false, None)]
+   #[case::portal_check_disabled(NM_CONNECTIVITY_PORTAL, false, Some(true))]
+   #[case::limited_check_disabled(NM_CONNECTIVITY_LIMITED, false, None)]
+   fn maps_connectivity_to_captive_portal(
+      #[case] connectivity: u32,
+      #[case] check_enabled: bool,
+      #[case] expected: Option<bool>,
+   ) {
+      assert_eq!(captive_portal_status(connectivity, check_enabled), expected);
    }
 
    #[rstest]
@@ -1299,6 +1341,7 @@ eth0\t00000000\t015018AC\t0003\t0\t0\t0\t00000000\t0\t0\t0
       assert!(status.connected);
       assert_eq!(status.metered, None);
       assert_eq!(status.constrained, None);
+      assert_eq!(status.captive_portal, None);
       assert_eq!(status.connection_type, ConnectionType::Ethernet);
    }
 
@@ -1595,6 +1638,8 @@ mod dbus_tests {
       registration: AtomicU32,
       stall: AtomicBool,
       unreadable_metered: AtomicBool,
+      connectivity_check_enabled: AtomicBool,
+      unreadable_connectivity_check: AtomicBool,
    }
 
    impl Default for ServiceState {
@@ -1607,6 +1652,8 @@ mod dbus_tests {
             registration: AtomicU32::new(MM_MODEM_3GPP_REGISTRATION_STATE_HOME),
             stall: AtomicBool::new(false),
             unreadable_metered: AtomicBool::new(false),
+            connectivity_check_enabled: AtomicBool::new(true),
+            unreadable_connectivity_check: AtomicBool::new(false),
          }
       }
    }
@@ -1632,6 +1679,17 @@ mod dbus_tests {
       async fn connectivity(&self) -> u32 {
          self.delay_if_stalled().await;
          self.0.connectivity.load(Ordering::SeqCst)
+      }
+
+      #[zbus(property)]
+      fn connectivity_check_enabled(&self) -> zbus::fdo::Result<bool> {
+         if self.0.unreadable_connectivity_check.load(Ordering::SeqCst) {
+            Err(zbus::fdo::Error::Failed(
+               "connectivity check state unavailable".to_owned(),
+            ))
+         } else {
+            Ok(self.0.connectivity_check_enabled.load(Ordering::SeqCst))
+         }
       }
 
       #[zbus(property)]
@@ -1764,6 +1822,7 @@ mod dbus_tests {
             connected: true,
             metered: None,
             constrained: None,
+            captive_portal: None,
             connection_type: ConnectionType::Ethernet,
          }
       } else {
@@ -1806,6 +1865,7 @@ mod dbus_tests {
                connected: true,
                metered: Some(false),
                constrained: Some(false),
+               captive_portal: Some(false),
                connection_type: ConnectionType::Wifi,
             }
          );
@@ -1882,6 +1942,7 @@ mod dbus_tests {
          for connectivity in [
             NM_CONNECTIVITY_FULL,
             NM_CONNECTIVITY_PORTAL,
+            NM_CONNECTIVITY_LIMITED,
             NM_CONNECTIVITY_NONE,
             NM_CONNECTIVITY_FULL,
          ] {
@@ -1898,6 +1959,10 @@ mod dbus_tests {
             if status.connected {
                assert_eq!(
                   status.constrained,
+                  Some(connectivity == NM_CONNECTIVITY_LIMITED)
+               );
+               assert_eq!(
+                  status.captive_portal,
                   Some(connectivity == NM_CONNECTIVITY_PORTAL)
                );
             }
@@ -1915,12 +1980,11 @@ mod dbus_tests {
          state
             .connectivity
             .store(NM_CONNECTIVITY_UNKNOWN, Ordering::SeqCst);
-         assert!(
-            network_manager_connection_status(&connection)
-               .await
-               .unwrap()
-               .connected
-         );
+         let status = network_manager_connection_status(&connection)
+            .await
+            .unwrap();
+         assert!(status.connected);
+         assert_eq!(status.captive_portal, None);
          state
             .global_state
             .store(NM_STATE_DISCONNECTED, Ordering::SeqCst);
@@ -1930,6 +1994,34 @@ mod dbus_tests {
                .unwrap(),
             ConnectionStatus::disconnected()
          );
+      });
+   }
+
+   #[rstest]
+   #[case::disabled(false, false)]
+   #[case::unreadable(true, true)]
+   fn captive_portal_is_unknown_without_an_enabled_connectivity_check(
+      #[case] enabled: bool,
+      #[case] unreadable: bool,
+   ) {
+      let bus = PrivateBus::new();
+      zbus::block_on(async {
+         let state = Arc::new(ServiceState::default());
+         state
+            .connectivity_check_enabled
+            .store(enabled, Ordering::SeqCst);
+         state
+            .unreadable_connectivity_check
+            .store(unreadable, Ordering::SeqCst);
+         let _manager = network_manager(&bus, &state).await;
+         let connection = bus.connection().await;
+         // An unreadable check state must not fail the status call.
+         let status = network_manager_connection_status(&connection)
+            .await
+            .unwrap();
+         assert!(status.connected);
+         assert_eq!(status.constrained, Some(false));
+         assert_eq!(status.captive_portal, None);
       });
    }
 

@@ -7,6 +7,7 @@ private struct ConnectionStatusPayload: Encodable {
    let connected: Bool
    let metered: Bool
    let constrained: Bool
+   let captivePortal: Bool?
    let connectionType: ConnectionType
 }
 
@@ -50,11 +51,14 @@ class ConnectivityPlugin: Plugin {
    @objc public func connectionStatus(_ invoke: Invoke) throws {
       let path = resolveCurrentPath()
       let connectionType = Self.resolveConnectionType(path)
+      let connected = path.status == .satisfied
 
+      // NWPath has no public captive portal signal, so only a disconnected path is known.
       invoke.resolve(ConnectionStatusPayload(
-         connected: path.status == .satisfied,
+         connected: connected,
          metered: path.isExpensive,
          constrained: path.isConstrained,
+         captivePortal: connected ? nil : false,
          connectionType: connectionType
       ))
    }

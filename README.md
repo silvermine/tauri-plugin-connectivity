@@ -180,6 +180,7 @@ async function checkConnection() {
    console.debug(`Type: ${status.connectionType}`);
    console.debug(`Metered: ${status.metered}`);
    console.debug(`Constrained: ${status.constrained}`);
+   console.debug(`Captive portal: ${status.captivePortal}`);
 }
 ```
 
@@ -196,6 +197,11 @@ async function shouldDownload(): Promise<boolean> {
 
    if (!status.connected) {
       console.debug('No internet connection');
+      return false;
+   }
+
+   if (status.captivePortal === true) {
+      console.debug('Captive portal detected — deferring download');
       return false;
    }
 
@@ -258,6 +264,7 @@ connectivity = { git = "https://github.com/silvermine/tauri-plugin-connectivity"
 fn check_connection() -> connectivity::Result<bool> {
    let status = connectivity::connection_status()?;
    Ok(status.connected
+      && status.captive_portal != Some(true)
       && status.metered == Some(false)
       && status.constrained == Some(false))
 }
@@ -278,6 +285,7 @@ The `connectionStatus()` function returns a `ConnectionStatus` object:
 | `connected`      | `boolean`         | Whether the device has an active network path                     |
 | `metered`        | `boolean \| null` | Whether data usage is billed or limited, or `null` when unknown   |
 | `constrained`    | `boolean \| null` | Whether the connection is constrained, or `null` when unknown     |
+| `captivePortal`  | `boolean \| null` | Whether the OS detected a captive portal, or `null` when unknown  |
 | `connectionType` | `ConnectionType`  | The physical transport: `wifi`, `ethernet`, `cellular`, `unknown` |
 
 For `metered` and `constrained`, `true` means the restriction is confirmed,
@@ -285,6 +293,12 @@ For `metered` and `constrained`, `true` means the restriction is confirmed,
 platform could not determine the value. Restrictive policies should require
 both fields to be exactly `false`, as shown above, rather than treating an
 unknown value as safe.
+
+`constrained` reports data-cost restrictions, and on Linux also NetworkManager
+`LIMITED` connectivity. A captive portal is reported in `captivePortal`. Treat
+only `true` as a portal, because iOS and macOS report `null` while connected.
+`connected: true` does not guarantee internet access, so the result of the
+first request is the reliable test.
 
 ModemManager registration states `5`, `7`, and `10` are recognized as roaming
 and therefore report `constrained: true` in both Rust and JavaScript. States `7`
@@ -323,7 +337,8 @@ path reported by `NWPathMonitor`, so inactive transports are not listed.
 | ---------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------- | ---------------------------------------------- | --------------------------- | ---------------------------------- |
 | `connected`      | `InternetAccess` or `ConstrainedInternetAccess`                                     | NetworkManager `FULL`/`PORTAL`/`LIMITED` or up IPv4/IPv6 default route fallback | `nw_path_get_status == satisfied`              | `NWPath.status` satisfied   | `NET_CAPABILITY_INTERNET`          |
 | `metered`        | `NetworkCostType` Fixed/Variable; Unknown is `None` in Rust and `null` in JavaScript | NetworkManager primary device `Metered`; unknown/unavailable signals are `None` in Rust and `null` in JavaScript | `nw_path_is_expensive`                         | `NWPath.isExpensive`        | absence of `NOT_METERED`           |
-| `constrained`    | `ConstrainedInternetAccess`, data-limit, roaming, or background data restrictions; computed independently of `metered`, so unknown cost alone does not make this `None` | NetworkManager portal/limited/metered or cellular roaming; unknown/unavailable signals are `None` in Rust and `null` in JavaScript | `nw_path_is_constrained`                       | `NWPath.isConstrained`      | missing `VALIDATED`, or Data Saver / `RESTRICT_BACKGROUND_STATUS` on a metered active network |
+| `constrained`    | Data-limit, roaming, or background data restrictions; computed independently of `metered`, so unknown cost alone does not make this `None` | NetworkManager limited/metered or cellular roaming; unknown/unavailable signals are `None` in Rust and `null` in JavaScript | `nw_path_is_constrained`                       | `NWPath.isConstrained`      | `RESTRICT_BACKGROUND_STATUS_ENABLED` (Data Saver, or the app's background data turned off) on a metered active network |
+| `captivePortal`  | `ConstrainedInternetAccess`                                                         | NetworkManager `PORTAL`; `UNKNOWN`, a disabled connectivity check, and the passive fallback are `None` in Rust and `null` in JavaScript | `None`/`null` while connected (no public signal) | `null` while connected (no public signal) | `NET_CAPABILITY_CAPTIVE_PORTAL`    |
 | `connectionType` | WWAN/WLAN/IANA interface type                                                       | NetworkManager device type or sysfs fallback      | First `nw_path_enumerate_interfaces` entry     | `NWPath.usesInterfaceType(_:)` priority | `TRANSPORT_*` capabilities         |
 
 ## Development Standards

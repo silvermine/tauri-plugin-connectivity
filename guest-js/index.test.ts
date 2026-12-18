@@ -8,6 +8,7 @@ const CONNECTED_WIFI: ConnectionStatus = {
    connected: true,
    metered: false,
    constrained: false,
+   captivePortal: false,
    connectionType: 'wifi',
 };
 
@@ -15,6 +16,7 @@ const CONNECTED_CELLULAR: ConnectionStatus = {
    connected: true,
    metered: true,
    constrained: false,
+   captivePortal: false,
    connectionType: 'cellular',
 };
 
@@ -22,6 +24,7 @@ const CONNECTED_ETHERNET: ConnectionStatus = {
    connected: true,
    metered: false,
    constrained: false,
+   captivePortal: false,
    connectionType: 'ethernet',
 };
 
@@ -29,6 +32,7 @@ const DISCONNECTED: ConnectionStatus = {
    connected: false,
    metered: false,
    constrained: false,
+   captivePortal: false,
    connectionType: 'unknown',
 };
 
@@ -36,6 +40,7 @@ const CONNECTED_UNKNOWN_POLICY: ConnectionStatus = {
    connected: true,
    metered: null,
    constrained: null,
+   captivePortal: null,
    connectionType: 'ethernet',
 };
 

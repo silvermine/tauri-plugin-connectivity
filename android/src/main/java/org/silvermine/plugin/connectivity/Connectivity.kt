@@ -22,7 +22,6 @@ class Connectivity(context: Context) {
          ?: return NativeConnectionStatus.disconnected().toJSObject()
 
       val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-      val isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
 
       if (!AndroidConnectivityMapper.isConnected(hasInternet)) {
          return NativeConnectionStatus.disconnected().toJSObject()
@@ -35,14 +34,15 @@ class Connectivity(context: Context) {
          capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
          hasTemporarilyNotMetered
       )
+      val captivePortal = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
       val status = NativeConnectionStatus(
          connected = true,
          metered = metered,
          constrained = AndroidConnectivityMapper.isConstrained(
-            isValidated,
             isBackgroundRestricted(manager),
             metered
          ),
+         captivePortal = captivePortal,
          connectionType = AndroidConnectivityMapper.connectionType(
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
@@ -90,7 +90,8 @@ class Connectivity(context: Context) {
    }
 
    private fun isBackgroundRestricted(manager: ConnectivityManager): Boolean {
-      // Data Saver's restrict-background status was added after API 23.
+      // API 24 added this status. It is `ENABLED` for Data Saver and when the user
+      // turns off background data for this app.
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
          return false
       }
@@ -112,6 +113,7 @@ data class NativeConnectionStatus(
    val connected: Boolean,
    val metered: Boolean,
    val constrained: Boolean,
+   val captivePortal: Boolean,
    val connectionType: ConnectionType
 ) {
    fun toJSObject(): JSObject {
@@ -120,6 +122,7 @@ data class NativeConnectionStatus(
       status.put("connected", connected)
       status.put("metered", metered)
       status.put("constrained", constrained)
+      status.put("captivePortal", captivePortal)
       status.put("connectionType", connectionType.serializedName)
 
       return status
@@ -131,6 +134,7 @@ data class NativeConnectionStatus(
             connected = false,
             metered = false,
             constrained = false,
+            captivePortal = false,
             connectionType = ConnectionType.UNKNOWN
          )
       }
