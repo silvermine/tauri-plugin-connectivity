@@ -1,6 +1,7 @@
 # Linux Connectivity Manual Testing
 
-Manual Linux scenarios for exercising `src/platform/linux.rs`.
+Manual Linux scenarios for exercising
+`crates/connectivity/src/platform/linux.rs`.
 
 The Linux implementation has two runtime paths:
 
@@ -35,7 +36,7 @@ The Status column shows which scenarios were tested manually.
 | Scenario | Environment | Status | Expected result |
 | -------- | ----------- | ------ | --------------- |
 | Passive fallback connected | WSL2 or VM without NetworkManager | Tested | `connected: true`, `ethernet` |
-| Passive fallback disconnected | WSL2 or VM without default route | Tested | disconnected |
+| Passive fallback disconnected | WSL2 or VM without an IPv4 or IPv6 default route | Tested | disconnected |
 | NetworkManager full connectivity | VirtualBox NAT or bridged adapter | Tested | `connected: true`, `ethernet` |
 | NetworkManager metered | VirtualBox NAT or bridged adapter | Tested | `metered: true`, `constrained: true` |
 | NetworkManager disabled | VirtualBox VM | Tested | disconnected |
@@ -48,6 +49,7 @@ The Status column shows which scenarios were tested manually.
 | Unknown transport | VM or uncommon primary interface | Tested | `connectionType: "unknown"` |
 | Cellular modem | ModemManager and WWAN hardware | Not tested | `connectionType: "cellular"` |
 | Cellular roaming | ModemManager and roaming SIM/network | Not tested | `constrained: true` |
+| Connection status changes | VirtualBox NAT adapter, and WSL2 or VM without NetworkManager | Not tested | one `Status Changes` entry per real change, none for repeats |
 
 VirtualBox NAT, bridged, host-only, and internal networks normally appear in the
 guest as Ethernet. Use physical hardware or USB pass-through for Wi-Fi and WWAN
@@ -393,13 +395,20 @@ route exists:
 }
 ```
 
-To test fallback disconnected, delete the default route temporarily:
+To test fallback disconnected, delete the default routes temporarily. The
+fallback reports connected while any IPv4 or IPv6 default route is up, so
+delete the IPv6 one too when `ip -6 route show default` lists one:
 
 ```sh
 DEFAULT_ROUTE="$(ip route show default | head -n 1)"
 sudo ip route del default
+ip -6 route show default
+sudo ip -6 route del default
 ip route
 ```
+
+A router advertisement can add the IPv6 default route back after a while. If
+the status stays connected, check `ip -6 route show default` again.
 
 Expected response:
 
@@ -815,10 +824,15 @@ sudo ip link set "$IFACE" up
 sudo ip route add default via "$GATEWAY" dev "$IFACE"
 ```
 
-To cover fallback disconnected:
+To cover fallback disconnected, delete the default routes. The fallback
+reports connected while any IPv4 or IPv6 default route is up, so delete the
+IPv6 one too when `ip -6 route show default` lists one, or use a VM without
+IPv6:
 
 ```sh
 sudo ip route del default
+ip -6 route show default
+sudo ip -6 route del default
 ```
 
 Expected response:
@@ -1049,3 +1063,213 @@ should also be true:
    "connectionType": "unknown"
 }
 ```
+
+## Connection Status Change Scenarios
+
+The example app calls `onConnectionStatusChanged()` when it starts and lists
+each status it receives under `Status Changes`, newest first. The status panel
+shows each of these statuses as it arrives, and what `Refresh` reads until the
+next one arrives; the line under its heading says which of the two it shows. The
+first entry is the status at startup. Each later entry must differ from the entry
+before it in at least one field.
+
+The plugin reads the status again after each of these triggers:
+
+   * A NetworkManager broadcast `PropertiesChanged` signal on its root object
+     for `Connectivity`, `ConnectivityCheckEnabled`, `State`,
+     `PrimaryConnection`, or `Metered`. A signal sent to the app directly rather
+     than broadcast is ignored.
+   * NetworkManager starting or stopping on the system bus.
+   * One follow-up check 5 seconds after the plugin subscribes to
+     NetworkManager's signals or the last of the signals above since. It
+     corrects a read that fell back to the passive path while NetworkManager was
+     busy, and picks up the result of NetworkManager's connectivity check. Other
+     NetworkManager signals, such as changes of `Devices` or
+     `ActiveConnections`, do not delay it.
+   * A periodic check every 5 seconds while the system bus is unavailable,
+     NetworkManager is not running, or NetworkManager did not answer at the last
+     check.
+
+NetworkManager signals that arrive while a read runs are merged into one more
+read.
+
+Only a changed status adds an entry. Pressing `Refresh` never adds one.
+
+ModemManager is not watched, so a change in cellular roaming, which affects
+`constrained`, adds an entry only with the next NetworkManager change.
+
+To watch the signals NetworkManager sends while testing, run in a second
+terminal:
+
+```sh
+gdbus monitor --system --dest org.freedesktop.NetworkManager
+```
+
+### With NetworkManager
+
+Use `nm-vm` with a NAT adapter and capture `PROFILE` and `IFACE` as in
+[Useful Observation Commands](#useful-observation-commands).
+
+1. Start the example app.
+
+   Expected: one entry, `connected: true, type: ethernet`.
+
+2. Press `Refresh` several times, and run
+   `nmcli networking connectivity check` several times.
+
+   NetworkManager can send `PropertiesChanged` signals for this, but the status
+   does not change. Expected: no new entry, including after the follow-up check
+   5 seconds later.
+
+3. Turn networking off:
+
+   ```sh
+   sudo nmcli networking off
+   ```
+
+   Expected: one new entry, `connected: false, type: unknown`, without pressing
+   `Refresh`.
+
+4. Turn networking back on:
+
+   ```sh
+   sudo nmcli networking on
+   sudo nmcli connection up "$PROFILE"
+   ```
+
+   Expected: a new entry, `connected: true, type: ethernet`. NetworkManager can
+   report limited connectivity until its connectivity check completes, which
+   shows as an entry with `constrained: true` followed by one with
+   `constrained: false`, at the latest from the follow-up check 5 seconds after
+   the last NetworkManager status signal.
+
+5. Mark the profile metered, then unmetered:
+
+   ```sh
+   sudo nmcli connection modify "$PROFILE" connection.metered yes
+   sudo nmcli connection down "$PROFILE"
+   sudo nmcli connection up "$PROFILE"
+
+   sudo nmcli connection modify "$PROFILE" connection.metered no
+   sudo nmcli connection down "$PROFILE"
+   sudo nmcli connection up "$PROFILE"
+   ```
+
+   Expected: entries with `metered: true, constrained: true`, then entries
+   with `metered: false, constrained: false`. The
+   `connection down` step adds a disconnected entry in between.
+
+6. In VirtualBox, uncheck `Cable connected`, then check it again.
+
+   Expected: one entry with `connected: false`, then one with
+   `connected: true` once NetworkManager reconnects.
+
+7. Stop NetworkManager, then start it:
+
+   ```sh
+   sudo systemctl stop NetworkManager
+   sudo systemctl start NetworkManager
+   ```
+
+   Expected: after the stop, an entry with `metered: null, constrained: null`
+   from the passive fallback while an IPv4 or IPv6 default route remains, or a
+   disconnected entry if stopping NetworkManager removes both. After the start,
+   an entry with the NetworkManager values once NetworkManager is running. If a
+   read falls back to the passive path while NetworkManager starts, the
+   follow-up check 5 seconds after the start or its last status signal adds
+   that entry. While NetworkManager's connectivity is still `unknown`, its
+   `State` stays below `70`, so an entry with `connected: false` can come
+   before the one with the NetworkManager values.
+
+8. Turn NetworkManager's connectivity check off, then on again. This needs a
+   configured connectivity check, so first check that `Connectivity` is `u 4`
+   and `ConnectivityCheckEnabled` is `b true` with the `busctl get-property`
+   commands of `NetworkManager Connectivity Check Disabled` above. Then run:
+
+   ```sh
+   sudo busctl set-property \
+      org.freedesktop.NetworkManager \
+      /org/freedesktop/NetworkManager \
+      org.freedesktop.NetworkManager \
+      ConnectivityCheckEnabled b false
+
+   sudo busctl set-property \
+      org.freedesktop.NetworkManager \
+      /org/freedesktop/NetworkManager \
+      org.freedesktop.NetworkManager \
+      ConnectivityCheckEnabled b true
+   ```
+
+   `Connectivity` normally stays `u 4`, so only `captivePortal` changes.
+   Expected: one entry with `captivePortal: null`, then one with
+   `captivePortal: false`, without pressing `Refresh`. NetworkManager saves the
+   value and keeps it after a restart, so make sure the last command ran.
+
+9. Reload the page: right-click it, choose `Inspect Element`, and run
+   `location.reload()` in the console of the developer tools. Then repeat
+   steps 3 and 4.
+
+   Expected: `Status Changes` starts again with one entry, the current status,
+   and steps 3 and 4 add their entries once each, as before the reload.
+
+10. Press `Stop watching`, then repeat step 3. Press `Watch`, then repeat
+    step 4.
+
+    Expected: step 3 adds no entry. Pressing `Watch` adds one entry with the
+    current status, the same as step 3's entry, and step 4 adds its entries as
+    before.
+
+### Without NetworkManager
+
+Use WSL2 or `fallback-vm` with NetworkManager stopped, so the plugin uses the
+passive fallback and the periodic check. The fallback reports connected while
+any IPv4 or IPv6 default route is up, so the steps below remove and restore
+both. Skip the IPv6 commands when `ip -6 route show default` lists no route,
+for example in a VM without IPv6. A router advertisement can add the IPv6
+default route back after a while, so check `ip -6 route show default` again if
+the status stays connected. Capture the default routes first:
+
+```sh
+ip route show default
+ip -6 route show default
+```
+
+1. Start the example app.
+
+   Expected: one entry, `connected: true, metered: null, constrained: null`.
+
+2. Delete the default routes:
+
+   ```sh
+   sudo ip route del default
+   sudo ip -6 route del default
+   ```
+
+   Expected: one new entry, `connected: false, type: unknown`, after the next
+   periodic check, about 5 seconds later, without pressing `Refresh`.
+
+3. Restore the default routes. Replace each gateway and interface with the
+   `via` and `dev` values that `ip route show default` and
+   `ip -6 route show default` printed above. The IPv6 route can use a
+   different interface from the IPv4 one, and a link-local IPv6 gateway, such
+   as `fe80::1`, works only with its own interface:
+
+   ```sh
+   sudo ip route add default via "$GATEWAY" dev "$IFACE"
+   sudo ip -6 route add default via "$GATEWAY6" dev "$IFACE6"
+   ```
+
+   Expected: one new entry, `connected: true, metered: null,
+   constrained: null`, after the next periodic check.
+
+4. Leave the app running without changing the network for a few periodic
+   checks.
+
+   Expected: no new entry.
+
+A transition can pass through an intermediate state, for example disconnected
+while a profile is brought down and up. Each such state is its own entry. If an
+entry repeats the one before it, or a real change still produces no entry once
+the follow-up check has run, 5 seconds after the last NetworkManager status
+signal or NetworkManager starting or stopping (or the next periodic check
+without NetworkManager), record the steps and the `Status Changes` log.

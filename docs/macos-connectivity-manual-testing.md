@@ -49,6 +49,7 @@ cargo test --workspace --lib
 | Wi-Fi and Ethernet available | Not tested | preferred interface is the connection type; both can appear in supported types |
 | VPN over Wi-Fi | Not tested | transport can be `unknown` and supported types can be empty when only the tunnel is exposed |
 | Query immediately on launch | Not tested | the real status, or "not known yet" before the first path update; never a made-up disconnected status |
+| Connection status changes | Not tested | one `Status Changes` entry per real change, none for repeats |
 
 ## Base Test Setup
 
@@ -176,18 +177,19 @@ queries the status. A query made before that update gets no status.
 
 1. Connect to Wi-Fi, then fully quit and relaunch the example app.
 
-   Expected: the status panel shows the Wi-Fi status. If the app queried
-   before the first path update, it shows
-   `The connection status is not known yet.` instead, with
-   `connection status is not known yet` as the details. If only the
-   supported types were read before it, `Supported Connection Types` shows
-   `unavailable` and the plain note
-   `supported connection types are not known yet`.
+   Expected: the status panel shows the Wi-Fi status and its supported
+   connection types, reported by `onConnectionStatusChanged()`. If the app
+   queried before the first path update, the panel can show
+   `The connection status is not known yet.` until then, or, if only the
+   supported types were read before it, `unavailable` supported types with the
+   plain note `supported connection types are not known yet`. This is usually
+   too brief to see; [Delay The First Update](#delay-the-first-update) makes it
+   last. The first `Status Changes` entry is the Wi-Fi status, with no
+   `connected: false` entry before it.
 
-2. Press `Refresh`, or `Try again` if the app showed that the status is not
-   known yet.
+2. Press `Refresh`.
 
-   Expected: the Wi-Fi status.
+   Expected: the Wi-Fi status, read with `connectionStatus()`.
 
 #### Delay The First Update
 
@@ -209,14 +211,22 @@ Then, connected to Wi-Fi:
 
    Expected: the status panel shows `The connection status is not known yet.`
    as plain text rather than as a failure, with
-   `connection status is not known yet` as the details. The terminal shows
-   `DEBUG` lines that say `the connection status is not known yet`, and no
-   `WARN` line about it.
+   `connection status is not known yet` as the details. `Status Changes` has
+   no entry and no error. The terminal shows `DEBUG` lines that say
+   `the connection status is not known yet`, and no `WARN` line about it.
 
-2. Wait until 10 seconds have passed since the app started, then press
-   `Try again`.
+2. Wait until 10 seconds have passed since the app started, without pressing
+   anything.
 
-   Expected: the Wi-Fi status.
+   Expected: `Status Changes` gets its first entry, the Wi-Fi status, with no
+   `connected: false` entry before it. At the same time, the status panel
+   shows the Wi-Fi status and its supported connection types, reported by
+   `onConnectionStatusChanged()` at the time of that entry.
+
+3. Press `Refresh`.
+
+   Expected: the Wi-Fi status, read with `connectionStatus()`, and no new
+   `Status Changes` entry.
 
 Revert the change afterwards.
 
@@ -244,3 +254,70 @@ Expected, over a few runs while online: the first line is either
 `Err(NotYetKnown)` or the real status, and the second line is always the real
 status. Neither line is a `connected: false` status, and the first line appears
 at once.
+
+### Connection Status Changes
+
+The example app calls `onConnectionStatusChanged()` when it starts and lists
+each status it receives under `Status Changes`, newest first. The status panel
+shows each of these statuses as it arrives, and what `Refresh` reads until the
+next one arrives; the line under its heading says which of the two it shows. The
+first entry is the status at startup. Each later entry must differ from the entry
+before it in at least one field.
+
+Each `NWPathMonitor` update makes the plugin read the cached status again, and
+only a changed status adds an entry. Pressing `Refresh` never adds one.
+
+1. Connect to Wi-Fi with Ethernet disconnected, then start the example app.
+
+   Expected: one entry, `connected: true, type: wifi`, with no
+   `connected: false` entry before it, even when the app subscribed before the
+   first path update.
+
+2. Press `Refresh` several times.
+
+   Expected: no new entry.
+
+3. Turn Wi-Fi off.
+
+   Expected: one new entry, `connected: false, type: unknown`, without pressing
+   `Refresh`.
+
+4. Turn Wi-Fi back on.
+
+   Expected: one new entry, `connected: true, type: wifi`, once macOS joins the
+   network.
+
+5. Connect Ethernet while Wi-Fi stays on.
+
+   Expected: a new entry with `type: ethernet` if Ethernet becomes the
+   preferred interface; otherwise, no entry.
+
+6. Enable Low Data Mode for the active network, then disable it.
+
+   Expected: one entry with `constrained: true`, then one with
+   `constrained: false`.
+
+7. Renew the DHCP lease of the active network from its `TCP/IP` details in
+   `System Settings > Network`.
+
+   The path monitor can report an update for this, but the status does not
+   change. Expected: no new entry.
+
+8. Reload the page: right-click it, choose `Inspect Element`, and run
+   `location.reload()` in the console of the Web Inspector. Then repeat steps
+   3 and 4.
+
+   Expected: `Status Changes` starts again with one entry, the current status,
+   and steps 3 and 4 add their entries once each, as before the reload.
+
+9. Press `Stop watching`, then repeat step 3. Press `Watch`, then repeat
+   step 4.
+
+   Expected: step 3 adds no entry. Pressing `Watch` adds one entry with the
+   current status, the same as step 3's entry, and step 4 adds its entry as
+   before.
+
+A transition can pass through an intermediate state, for example disconnected
+while switching networks. Each such state is its own entry. If an entry repeats
+the one before it, or a real change produces no entry after a few seconds,
+record the steps and the `Status Changes` log.

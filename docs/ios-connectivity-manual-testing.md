@@ -52,6 +52,7 @@ swift test
 | Supported transport classes on Wi-Fi + Cellular | Not tested | `supportedConnectionTypes()` returns `["wifi", "cellular"]` |
 | Supported transport classes in Airplane Mode | Not tested | `supportedConnectionTypes()` returns `[]` |
 | VPN over Wi-Fi | Not tested | connected; transport can be `unknown` and supported types can be empty when only the tunnel is exposed |
+| Connection status changes | Not tested | one `Status Changes` entry per real change, none for repeats |
 
 ## Base Test Setup
 
@@ -177,7 +178,9 @@ Expected response, the same as in airplane mode:
 ```
 
 The path is not satisfied, although it can still list the cellular interface
-or report itself as expensive. Those flags do not appear in the status.
+or report itself as expensive. Those flags do not appear in the status, so
+`Status Changes` gets one `connected: false` entry and no more while cellular
+data stays off for the app.
 
 Turn cellular data back on for the example app afterwards.
 
@@ -187,24 +190,26 @@ Turn cellular data back on for the example app afterwards.
 The plugin starts the monitor when it loads, so the update has normally
 arrived before the example app queries the status. Until it arrives, the
 plugin answers at once without a status: `connectionStatus()` rejects with
-`connection status is not known yet`, and `supportedConnectionTypes()` with
-`supported connection types are not known yet`.
+`connection status is not known yet`, `supportedConnectionTypes()` with
+`supported connection types are not known yet`, and
+`onConnectionStatusChanged()` resolves and calls its handler when the first
+status arrives.
 
 1. Connect the device to Wi-Fi, then fully quit and relaunch the example app.
 
-   Expected: the status panel shows the Wi-Fi status. If the app queried
-   before the first path update, it shows
-   `The connection status is not known yet.` instead, with
-   `connection status is not known yet` as the details. If only the
-   supported types were read before it, `Supported Connection Types` shows
-   `unavailable` and the plain note
-   `supported connection types are not known yet`.
-   Either way, the app does not pause at launch.
+   Expected: the status panel shows the Wi-Fi status and its supported
+   connection types, reported by `onConnectionStatusChanged()`. If the app
+   queried before the first path update, the panel can show
+   `The connection status is not known yet.` until then, or, if only the
+   supported types were read before it, `unavailable` supported types with the
+   plain note `supported connection types are not known yet`. This is usually
+   too brief to see; [Delay The First Update](#delay-the-first-update) makes it
+   last. The first `Status Changes` entry is the Wi-Fi status, with no
+   `connected: false` entry before it, and the app does not pause at launch.
 
-2. Press `Refresh`, or `Try again` if the app showed that the status is not
-   known yet.
+2. Press `Refresh`.
 
-   Expected: the Wi-Fi status.
+   Expected: the Wi-Fi status, read with `connectionStatus()`.
 
 An online device must never report `connected: false` at launch.
 
@@ -229,12 +234,21 @@ Then, connected to Wi-Fi:
    as plain text rather than as a failure, with
    `connection status is not known yet` as the details. Details that start
    with `connection status detection failed` and contain `NOT_YET_KNOWN` mean
-   that the plugin did not recognize the answer.
+   that the plugin did not recognize the answer. `Status Changes` has no entry
+   and no error.
 
-2. Wait until 10 seconds have passed since the app started, then press
-   `Try again`.
+2. Wait until 10 seconds have passed since the app started, without pressing
+   anything.
 
-   Expected: the Wi-Fi status and its supported connection types.
+   Expected: `Status Changes` gets its first entry, the Wi-Fi status, with no
+   `connected: false` entry before it. At the same time, the status panel
+   shows the Wi-Fi status and its supported connection types, reported by
+   `onConnectionStatusChanged()` at the time of that entry.
+
+3. Press `Refresh`.
+
+   Expected: the Wi-Fi status and its supported connection types, read with
+   `connectionStatus()`, and no new `Status Changes` entry.
 
 Revert the change afterwards.
 
@@ -265,3 +279,80 @@ Wi-Fi interface. In that case the connection remains usable, but
 `connectionType` is `"unknown"` and `supportedConnectionTypes()` returns `[]`.
 The empty array describes the interfaces visible on the current path; it does
 not mean the physical Wi-Fi link is unavailable.
+
+### Connection Status Changes
+
+The example app calls `onConnectionStatusChanged()` when it starts and lists
+each status it receives under `Status Changes`, newest first. The status panel
+shows each of these statuses as it arrives, and what `Refresh` reads until the
+next one arrives; the line under its heading says which of the two it shows. The
+first entry is the status at startup. Each later entry must differ from the entry
+before it in at least one field.
+
+On iOS, entries follow the `NWPathMonitor` path updates. Pressing `Refresh`
+reads the status but never adds an entry.
+
+1. Connect to Wi-Fi with cellular data on, then start the example app.
+
+   Expected: one entry, `connected: true, type: wifi`, with no
+   `connected: false` entry before it.
+
+2. Press `Refresh` several times.
+
+   Expected: no new entry.
+
+3. Turn Wi-Fi off in `Settings > Wi-Fi`.
+
+   Expected: one new entry, `connected: true, type: cellular, metered: true`,
+   without pressing `Refresh`.
+
+4. Turn Wi-Fi back on.
+
+   Expected: one new entry, `type: wifi`, once the device joins the network.
+
+5. In Control Center, enable airplane mode, make sure Wi-Fi is off, then disable
+   airplane mode. Turn Wi-Fi back on if it stays off.
+
+   Expected: one entry with `connected: false, type: unknown`, then one for each
+   network that is restored.
+
+6. Enable Low Data Mode for the active network, return to the app, then disable
+   it and return to the app again. iOS suspends the app while Settings is open.
+
+   Expected: one entry with `constrained: true`, then one with
+   `constrained: false`.
+
+7. Renew the DHCP lease from `Settings > Wi-Fi > (i) > Renew Lease`.
+
+   The path monitor can report an update for this, but the status does not
+   change. Expected: no new entry.
+
+8. Send the app to the background, enable and disable airplane mode, then
+   return to the app.
+
+   Expected: the newest entry matches what `Refresh` reports.
+
+9. Reload the page: on the Mac, open the example app's page from the device's
+   entry in Safari's `Develop` menu, and run `location.reload()` in the
+   console of the Web Inspector. On a device, turn on
+   `Settings > Safari > Advanced > Web Inspector` first. Then repeat step 5.
+
+   Expected: `Status Changes` starts again with one entry, the current status,
+   and step 5 adds its entries once each, as before the reload.
+
+10. Press `Stop watching`, then enable airplane mode. A few seconds later,
+    press `Watch`, then disable airplane mode.
+
+    Expected: enabling airplane mode adds no entry. Pressing `Watch` adds one
+    entry with the current status, `connected: false, type: unknown`, and
+    disabling airplane mode adds one with the restored network.
+
+The Simulator follows the Mac's network and has no cellular. There, turn the
+Mac's Wi-Fi off and on, with no other Mac network connected, instead of steps 3
+to 5, and in steps 9 and 10. Expected: one entry with `connected: false`, then
+one with `connected: true`.
+
+A transition can pass through an intermediate state, for example disconnected
+while switching networks. Each such state is its own entry. If an entry repeats
+the one before it, or a real change produces no entry after a few seconds,
+record the steps and the `Status Changes` log.
