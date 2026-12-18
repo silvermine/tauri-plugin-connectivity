@@ -20,6 +20,9 @@ pub struct Connectivity<R: Runtime>(mobile::Connectivity<R>);
 #[cfg(desktop)]
 impl Connectivity {
    /// Returns the current network connection status.
+   ///
+   /// On macOS, a call made before the platform's first network path update
+   /// returns [`Error::NotYetKnown`].
    pub fn connection_status(&self) -> Result<ConnectionStatus> {
       debug!("querying connectivity status from plugin state");
       connectivity::connection_status()
@@ -30,6 +33,9 @@ impl Connectivity {
    /// Windows and Linux enumerate present adapters or devices, while macOS
    /// reports only interfaces available to the current satisfied network path.
    /// A recovered inventory can be a best-effort partial result.
+   ///
+   /// On macOS, a call made before the platform's first network path update
+   /// returns [`Error::SupportedConnectionTypesNotYetKnown`].
    pub fn supported_connection_types(&self) -> Result<Vec<ConnectionType>> {
       debug!("querying supported connection types from plugin state");
       connectivity::supported_connection_types()
@@ -106,11 +112,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
          #[cfg(target_os = "macos")]
          {
-            // Start the path monitor early. Its first update arrives
-            // asynchronously, so this does not guarantee a populated cache on
-            // return — it ensures the update has normally landed long before
-            // the webview loads and the frontend makes its first call. Until
-            // then, reads report disconnected (see the macOS connectivity backend).
+            // Start the path monitor early, so its first update, which arrives
+            // asynchronously, has normally landed long before the webview loads
+            // and the frontend makes its first call. This read only starts the
+            // monitor, and can itself return `Error::NotYetKnown`.
             let _ = connectivity::connection_status();
          }
 

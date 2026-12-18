@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use block2::{Block, RcBlock};
 use dispatch2::{DispatchQueue, DispatchRetained};
@@ -47,8 +47,14 @@ struct MacosConnectivityMonitor {
    _monitor: NwPathMonitor,
    _queue: DispatchRetained<DispatchQueue>,
    _handler: RcBlock<dyn Fn(NwPath)>,
-   cache: Arc<RwLock<Option<CachedConnectivity>>>,
+   cache: Arc<ConnectivityCache>,
 }
+
+/// The latest reported path, or [`None`] before the first update.
+///
+/// Each update replaces the whole value, so a poisoned lock still holds a
+/// complete one and is recovered rather than treated as an error.
+type ConnectivityCache = RwLock<Option<CachedConnectivity>>;
 
 /// Snapshot of the connectivity state derived from the latest reported path.
 #[derive(Clone)]
@@ -67,34 +73,35 @@ unsafe impl Sync for MacosConnectivityMonitor {}
 ///
 /// The monitor delivers path updates asynchronously on its dispatch queue,
 /// starting with an initial update shortly after `nw_path_monitor_start`.
-/// Until that first update lands, the cache is empty and this reports disconnected.
+/// Until that first update lands, the cache is empty and this returns
+/// [`Error::NotYetKnown`].
 /// Either way, re-check at the decision point rather than relying on earlier results.
 pub(crate) fn connection_status() -> Result<ConnectionStatus> {
    let monitor = MONITOR.get_or_init(create_monitor);
 
    monitor
       .as_ref()
-      .map(MacosConnectivityMonitor::current_status)
       .ok_or_else(|| Error::DetectionFailed {
          message: String::from("failed to create macOS path monitor"),
          code: None,
-      })
+      })?
+      .current_status()
 }
 
 /// Returns the supported transport classes of the last reported path.
 ///
-/// Until the first path update lands, the cache is empty and this reports an
-/// empty inventory, matching the disconnected status reported in that window.
+/// Until the first path update lands, the cache is empty and this returns
+/// [`Error::SupportedConnectionTypesNotYetKnown`].
 pub(crate) fn supported_connection_types() -> Result<Vec<ConnectionType>> {
    let monitor = MONITOR.get_or_init(create_monitor);
 
    monitor
       .as_ref()
-      .map(MacosConnectivityMonitor::supported_connection_types)
       .ok_or_else(|| Error::SupportedConnectionTypesDetectionFailed {
          message: String::from("failed to create macOS path monitor"),
          code: None,
-      })
+      })?
+      .supported_connection_types()
 }
 
 fn create_monitor() -> Option<MacosConnectivityMonitor> {
@@ -105,15 +112,10 @@ fn create_monitor() -> Option<MacosConnectivityMonitor> {
    }
 
    let queue = DispatchQueue::new("tauri.plugin.connectivity.path", None);
-   let cache = Arc::new(RwLock::new(None));
+   let cache = Arc::new(ConnectivityCache::new(None));
    let handler_cache = Arc::clone(&cache);
-   let handler = RcBlock::new(move |path: NwPath| match handler_cache.write() {
-      Ok(mut cache) => {
-         *cache = Some(read_connectivity(path));
-      }
-      Err(error) => {
-         warn!(%error, "failed to update macOS connectivity cache");
-      }
+   let handler = RcBlock::new(move |path: NwPath| {
+      store_connectivity(&handler_cache, read_connectivity(path));
    });
 
    unsafe {
@@ -131,37 +133,31 @@ fn create_monitor() -> Option<MacosConnectivityMonitor> {
 }
 
 impl MacosConnectivityMonitor {
-   fn current_status(&self) -> ConnectionStatus {
-      self
-         .cache
-         .read()
-         .map(|cache| cached_status(cache.clone()))
-         .unwrap_or_else(|error| {
-            warn!(%error, "failed to read macOS connection status cache");
-            ConnectionStatus::disconnected()
-         })
+   fn current_status(&self) -> Result<ConnectionStatus> {
+      cached_status(read_cache(&self.cache))
    }
 
-   fn supported_connection_types(&self) -> Vec<ConnectionType> {
-      self
-         .cache
-         .read()
-         .map(|cache| cached_supported_types(cache.clone()))
-         .unwrap_or_else(|error| {
-            warn!(%error, "failed to read macOS connectivity cache");
-            Vec::new()
-         })
+   fn supported_connection_types(&self) -> Result<Vec<ConnectionType>> {
+      cached_supported_types(read_cache(&self.cache))
    }
 }
 
-fn cached_status(cache: Option<CachedConnectivity>) -> ConnectionStatus {
+fn store_connectivity(cache: &ConnectivityCache, connectivity: CachedConnectivity) {
+   *cache.write().unwrap_or_else(PoisonError::into_inner) = Some(connectivity);
+}
+
+fn read_cache(cache: &ConnectivityCache) -> Option<CachedConnectivity> {
+   cache.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn cached_status(cache: Option<CachedConnectivity>) -> Result<ConnectionStatus> {
+   cache.map(|cache| cache.status).ok_or(Error::NotYetKnown)
+}
+
+fn cached_supported_types(cache: Option<CachedConnectivity>) -> Result<Vec<ConnectionType>> {
    cache
-      .map(|cache| cache.status)
-      .unwrap_or_else(ConnectionStatus::disconnected)
-}
-
-fn cached_supported_types(cache: Option<CachedConnectivity>) -> Vec<ConnectionType> {
-   cache.map(|cache| cache.supported_types).unwrap_or_default()
+      .map(|cache| cache.supported_types)
+      .ok_or(Error::SupportedConnectionTypesNotYetKnown)
 }
 
 /// Other interface types (loopback, `nw_interface_type_other`) intentionally
@@ -322,26 +318,58 @@ mod tests {
       );
    }
 
-   #[test]
-   fn missing_cached_status_defaults_to_disconnected() {
-      assert_eq!(cached_status(None), ConnectionStatus::disconnected());
+   fn wifi_connectivity() -> CachedConnectivity {
+      CachedConnectivity {
+         status: assemble_status(true, false, false, ConnectionType::Wifi),
+         supported_types: vec![ConnectionType::Wifi, ConnectionType::Ethernet],
+      }
    }
 
    #[test]
-   fn missing_cached_supported_types_defaults_to_empty() {
-      assert!(cached_supported_types(None).is_empty());
+   fn missing_cached_status_is_not_yet_known() {
+      assert!(matches!(cached_status(None), Err(Error::NotYetKnown)));
+   }
+
+   #[test]
+   fn missing_cached_supported_types_are_not_yet_known() {
+      assert!(matches!(
+         cached_supported_types(None),
+         Err(Error::SupportedConnectionTypesNotYetKnown)
+      ));
+   }
+
+   #[test]
+   fn cached_status_returns_cached_status() {
+      assert_eq!(
+         cached_status(Some(wifi_connectivity())).unwrap(),
+         wifi_connectivity().status
+      );
    }
 
    #[test]
    fn cached_supported_types_returns_cached_inventory() {
-      let cache = CachedConnectivity {
-         status: ConnectionStatus::disconnected(),
-         supported_types: vec![ConnectionType::Wifi, ConnectionType::Ethernet],
-      };
-
       assert_eq!(
-         cached_supported_types(Some(cache)),
+         cached_supported_types(Some(wifi_connectivity())).unwrap(),
          vec![ConnectionType::Wifi, ConnectionType::Ethernet]
+      );
+   }
+
+   #[test]
+   fn a_poisoned_cache_still_stores_and_returns_the_latest_path() {
+      let cache = Arc::new(ConnectivityCache::new(None));
+      let poisoner = Arc::clone(&cache);
+
+      let _ = std::thread::spawn(move || {
+         let _guard = poisoner.write().unwrap();
+         panic!("poison the cache");
+      })
+      .join();
+
+      assert!(cache.is_poisoned());
+      store_connectivity(&cache, wifi_connectivity());
+      assert_eq!(
+         cached_status(read_cache(&cache)).unwrap(),
+         wifi_connectivity().status
       );
    }
 

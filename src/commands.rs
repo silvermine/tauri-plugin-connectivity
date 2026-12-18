@@ -3,13 +3,13 @@ use tracing::{debug, warn};
 
 #[cfg(mobile)]
 use crate::ConnectivityExt;
-#[cfg(desktop)]
-use crate::Error;
-use crate::{ConnectionStatus, ConnectionType, Result};
+use crate::{ConnectionStatus, ConnectionType, Error, Result};
 
 /// Returns the current network connection status.
 ///
 /// On platforms without an implementation, this returns [`crate::Error::Unsupported`].
+/// A platform that reports the status asynchronously returns
+/// [`crate::Error::NotYetKnown`] until its first report.
 #[command]
 pub(crate) async fn connection_status<R: Runtime>(_app: AppHandle<R>) -> Result<ConnectionStatus> {
    debug!("received frontend request for connection_status");
@@ -30,6 +30,11 @@ pub(crate) async fn connection_status<R: Runtime>(_app: AppHandle<R>) -> Result<
          debug!(?status, "returning connection status to frontend");
          Ok(status)
       }
+      // An expected answer until the platform first reports a status.
+      Err(error @ Error::NotYetKnown) => {
+         debug!("the connection status is not known yet");
+         Err(error)
+      }
       Err(error) => {
          warn!(%error, "failed to resolve connection status");
          Err(error)
@@ -47,7 +52,9 @@ pub(crate) async fn connection_status<R: Runtime>(_app: AppHandle<R>) -> Result<
 /// result when another interface cannot be inspected. Detection failures that
 /// prevent recovery return [`crate::Error::SupportedConnectionTypesDetectionFailed`].
 /// On platforms without an implementation, this returns
-/// [`crate::Error::SupportedConnectionTypesUnsupported`].
+/// [`crate::Error::SupportedConnectionTypesUnsupported`]. A platform that reports
+/// its network path asynchronously returns
+/// [`crate::Error::SupportedConnectionTypesNotYetKnown`] until its first report.
 #[command]
 pub(crate) async fn supported_connection_types<R: Runtime>(
    _app: AppHandle<R>,
@@ -72,6 +79,11 @@ pub(crate) async fn supported_connection_types<R: Runtime>(
             "returning supported connection types to frontend"
          );
          Ok(connection_types)
+      }
+      // An expected answer until the platform first reports a network path.
+      Err(error @ Error::SupportedConnectionTypesNotYetKnown) => {
+         debug!("the supported connection types are not known yet");
+         Err(error)
       }
       Err(error) => {
          warn!(%error, "failed to resolve supported connection types");

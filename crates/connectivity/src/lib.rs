@@ -4,12 +4,24 @@
 //! and macOS. Callers running inside an async runtime should invoke them on a
 //! blocking worker thread.
 //!
-//! ```no_run
-//! let status = connectivity::connection_status()?;
-//! println!("connected: {}", status.connected);
+//! On macOS, the status comes from a path monitor that reports asynchronously,
+//! so a call made before its first update returns [`Error::NotYetKnown`] or
+//! [`Error::SupportedConnectionTypesNotYetKnown`].
 //!
-//! let supported_types = connectivity::supported_connection_types()?;
-//! println!("supported transports: {supported_types:?}");
+//! ```no_run
+//! match connectivity::connection_status() {
+//!    Ok(status) => println!("connected: {}", status.connected),
+//!    Err(connectivity::Error::NotYetKnown) => println!("status not known yet"),
+//!    Err(error) => return Err(error),
+//! }
+//!
+//! match connectivity::supported_connection_types() {
+//!    Ok(supported_types) => println!("supported transports: {supported_types:?}"),
+//!    Err(connectivity::Error::SupportedConnectionTypesNotYetKnown) => {
+//!       println!("supported transports not known yet");
+//!    }
+//!    Err(error) => return Err(error),
+//! }
 //! # Ok::<(), connectivity::Error>(())
 //! ```
 
@@ -23,13 +35,16 @@ pub use types::{ConnectionStatus, ConnectionType};
 /// Returns the current network connection status reported by the platform.
 ///
 /// Windows and Linux query their platform backends when this function is called.
-/// On macOS, the result comes from the latest asynchronous path-monitor update;
-/// until the first update arrives, it reports a disconnected state.
+/// On macOS, the result comes from the latest asynchronous path-monitor update.
+/// The first call to this function or [`supported_connection_types`] starts the
+/// monitor, and until its first update arrives, this returns
+/// [`Error::NotYetKnown`].
 ///
 /// # Errors
 ///
 /// Returns [`Error::Unsupported`] when the target has no connectivity backend,
-/// or [`Error::DetectionFailed`] when the platform cannot determine the status.
+/// [`Error::NotYetKnown`] on macOS before the first path update, or
+/// [`Error::DetectionFailed`] when the platform cannot determine the status.
 pub fn connection_status() -> Result<ConnectionStatus> {
    platform::connection_status()
 }
@@ -44,8 +59,10 @@ pub fn connection_status() -> Result<ConnectionStatus> {
 /// # Errors
 ///
 /// Returns [`Error::SupportedConnectionTypesUnsupported`] when the target has no
-/// inventory backend, or [`Error::SupportedConnectionTypesDetectionFailed`] when
-/// no transport can be recovered after a platform failure.
+/// inventory backend, [`Error::SupportedConnectionTypesNotYetKnown`] on macOS
+/// before the path monitor's first update (see [`connection_status`]), or
+/// [`Error::SupportedConnectionTypesDetectionFailed`] when no transport can be
+/// recovered after a platform failure.
 pub fn supported_connection_types() -> Result<Vec<ConnectionType>> {
    platform::supported_connection_types()
 }
