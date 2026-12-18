@@ -10,19 +10,18 @@ use crate::{ConnectionStatus, ConnectionType, ConnectivityExt, Error, Result};
 /// A platform that reports the status asynchronously returns
 /// [`crate::Error::NotYetKnown`] until its first report.
 #[command]
-pub(crate) async fn connection_status<R: Runtime>(_app: AppHandle<R>) -> Result<ConnectionStatus> {
+pub(crate) async fn connection_status<R: Runtime>(app: AppHandle<R>) -> Result<ConnectionStatus> {
    debug!("received frontend request for connection_status");
 
-   #[cfg(mobile)]
-   let result = _app.connectivity().connection_status();
-
-   #[cfg(desktop)]
-   let result = tauri::async_runtime::spawn_blocking(connectivity::connection_status)
-      .await
-      .map_err(|error| Error::DetectionFailed {
-         message: format!("connection status worker failed: {error}"),
-         code: None,
-      })?;
+   // Reads block on the platform or the native bridge, so keep them off the
+   // async runtime.
+   let result =
+      tauri::async_runtime::spawn_blocking(move || app.connectivity().connection_status())
+         .await
+         .map_err(|error| Error::DetectionFailed {
+            message: format!("connection status worker failed: {error}"),
+            code: None,
+         })?;
 
    match result {
       Ok(status) => {
@@ -56,20 +55,17 @@ pub(crate) async fn connection_status<R: Runtime>(_app: AppHandle<R>) -> Result<
 /// [`crate::Error::SupportedConnectionTypesNotYetKnown`] until its first report.
 #[command]
 pub(crate) async fn supported_connection_types<R: Runtime>(
-   _app: AppHandle<R>,
+   app: AppHandle<R>,
 ) -> Result<Vec<ConnectionType>> {
    debug!("received frontend request for supported_connection_types");
 
-   #[cfg(mobile)]
-   let result = _app.connectivity().supported_connection_types();
-
-   #[cfg(desktop)]
-   let result = tauri::async_runtime::spawn_blocking(connectivity::supported_connection_types)
-      .await
-      .map_err(|error| Error::SupportedConnectionTypesDetectionFailed {
-         message: format!("supported connection types worker failed: {error}"),
-         code: None,
-      })?;
+   let result =
+      tauri::async_runtime::spawn_blocking(move || app.connectivity().supported_connection_types())
+         .await
+         .map_err(|error| Error::SupportedConnectionTypesDetectionFailed {
+            message: format!("supported connection types worker failed: {error}"),
+            code: None,
+         })?;
 
    match result {
       Ok(connection_types) => {
