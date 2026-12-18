@@ -307,6 +307,18 @@
           "markdownDescription": "Denies the connection_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the observe_connection_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-observe-connection-status",
+          "markdownDescription": "Enables the observe_connection_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the observe_connection_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-observe-connection-status",
+          "markdownDescription": "Denies the observe_connection_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the supported_connection_types command without any pre-configured scope.",
           "type": "string",
           "const": "allow-supported-connection-types",
@@ -319,10 +331,10 @@
           "markdownDescription": "Denies the supported_connection_types command without any pre-configured scope."
         },
         {
-          "description": "Allows querying the current network connection status and supported connection transport classes.\n#### This default permission set includes:\n\n- `allow-connection-status`\n- `allow-supported-connection-types`",
+          "description": "Allows querying the current network connection status and supported connection transport classes, and observing connection status changes.\n#### This default permission set includes:\n\n- `allow-connection-status`\n- `allow-supported-connection-types`\n- `allow-observe-connection-status`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows querying the current network connection status and supported connection transport classes.\n#### This default permission set includes:\n\n- `allow-connection-status`\n- `allow-supported-connection-types`"
+          "markdownDescription": "Allows querying the current network connection status and supported connection transport classes, and observing connection status changes.\n#### This default permission set includes:\n\n- `allow-connection-status`\n- `allow-supported-connection-types`\n- `allow-observe-connection-status`"
         }
       ]
     }

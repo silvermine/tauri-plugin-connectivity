@@ -1,9 +1,8 @@
 use tauri::{AppHandle, Runtime, command};
 use tracing::{debug, warn};
 
-#[cfg(mobile)]
-use crate::ConnectivityExt;
-use crate::{ConnectionStatus, ConnectionType, Error, Result};
+use crate::observer::StatusSnapshot;
+use crate::{ConnectionStatus, ConnectionType, ConnectivityExt, Error, Result};
 
 /// Returns the current network connection status.
 ///
@@ -90,4 +89,29 @@ pub(crate) async fn supported_connection_types<R: Runtime>(
          Err(error)
       }
    }
+}
+
+/// Starts watching for connection changes and returns the current status with
+/// its sequence number, or `null` when the platform has not reported a status
+/// yet.
+///
+/// Changes arrive as the `connectivity://connection-status-changed` event. The
+/// frontend listens for it before it calls this command, and uses `sequence` to
+/// apply only the newest of the answer and the events. When this returns `null`,
+/// the first event carries the first status.
+#[command]
+pub(crate) async fn observe_connection_status<R: Runtime>(
+   app: AppHandle<R>,
+) -> Result<Option<StatusSnapshot>> {
+   debug!("received frontend request for observe_connection_status");
+
+   // Starting the observer can wait on the platform (a D-Bus round trip, or the
+   // native mobile bridge), so keep it off the async runtime.
+   tauri::async_runtime::spawn_blocking(move || app.connectivity().observe())
+      .await
+      .map_err(|error| Error::DetectionFailed {
+         message: format!("connection status observer worker failed: {error}"),
+         code: None,
+      })?
+      .inspect(|snapshot| debug!(?snapshot, "observing connection status for the frontend"))
 }

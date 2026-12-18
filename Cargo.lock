@@ -3210,6 +3210,7 @@ dependencies = [
  "connectivity",
  "rstest",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-plugin",
  "tracing",
