@@ -432,6 +432,10 @@ the monitor reports its first path, the promise rejects with
 | `captivePortal`  | `ConstrainedInternetAccess`                                                         | NetworkManager `PORTAL`; `UNKNOWN`, a disabled connectivity check, and the passive fallback are `None` in Rust and `null` in JavaScript | `None`/`null` while connected (no public signal) | `null` while connected (no public signal) | `NET_CAPABILITY_CAPTIVE_PORTAL`    |
 | `connectionType` | WWAN/WLAN/IANA interface type                                                       | NetworkManager device type or sysfs fallback      | First `nw_path_enumerate_interfaces` entry     | `NWPath.usesInterfaceType(_:)` priority | `TRANSPORT_*` capabilities         |
 
+On macOS and iOS, a path that is not satisfied reports `connected: false`,
+`metered: false`, `constrained: false`, `captivePortal: false`, and
+`connectionType: "unknown"`, whatever flags the path carries.
+
 ## Development Standards
 
 This project follows the

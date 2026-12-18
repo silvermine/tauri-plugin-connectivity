@@ -6,17 +6,21 @@ Manual iOS scenarios for exercising the native iOS backend under
 The iOS implementation uses `NWPathMonitor` to observe the current default
 network path. It reports connected when the latest `NWPath` has status
 `.satisfied`, `metered` from `NWPath.isExpensive`, and `constrained` from
-`NWPath.isConstrained`. The connection type is resolved by the pure
-`IosConnectivityMapper` seam (wifi → ethernet → cellular → unknown), which is
-unit tested in the `ios/ConnectivityCore` package.
+`NWPath.isConstrained`. A path that is not satisfied reports
+`connected: false`, `metered: false`, `constrained: false`,
+`captivePortal: false` and `connectionType: "unknown"`, whatever flags it
+carries. The status, including
+the connection type (wifi → ethernet → cellular → unknown), is mapped by the
+pure `IosConnectivityMapper` seam, which is unit tested in the
+`ios/ConnectivityCore` package.
 
 iOS has no public captive portal signal, so `captivePortal` is `null` while
 connected and `false` when disconnected. The examples below leave it out.
 
 ## Automated Tests
 
-The connection-type mapping has unit tests that run without a device or
-simulator:
+The status and connection-type mapping has unit tests that run without a
+device or simulator:
 
 ```sh
 cd ios/ConnectivityCore
@@ -40,6 +44,7 @@ swift test
 | Wi-Fi connected | Not tested | `connected: true`, `connectionType: "wifi"` |
 | Cellular connected | Not tested | `connected: true`, `connectionType: "cellular"` |
 | Airplane mode | Not tested | disconnected |
+| Cellular data off for the app | Not tested | disconnected, with `metered: false` and `connectionType: "unknown"` |
 | Expensive (cellular/personal hotspot) network | Not tested | `metered: true` |
 | Low Data Mode | Not tested | `constrained: true` |
 | USB / Thunderbolt Ethernet | Not tested | `connectionType: "ethernet"` |
@@ -153,6 +158,28 @@ Expected response:
    "connectionType": "unknown"
 }
 ```
+
+### Cellular Data Off For The App
+
+1. Disconnect Wi-Fi and keep cellular data on.
+2. In `Settings > Cellular`, turn cellular data off for the example app.
+3. Run or refresh the example app.
+
+Expected response, the same as in airplane mode:
+
+```json
+{
+   "connected": false,
+   "metered": false,
+   "constrained": false,
+   "connectionType": "unknown"
+}
+```
+
+The path is not satisfied, although it can still list the cellular interface
+or report itself as expensive. Those flags do not appear in the status.
+
+Turn cellular data back on for the example app afterwards.
 
 ### Connectivity Check Immediately On Launch
 

@@ -3,14 +3,6 @@ import Foundation
 import Network
 import Tauri
 
-private struct ConnectionStatusPayload: Encodable {
-   let connected: Bool
-   let metered: Bool
-   let constrained: Bool
-   let captivePortal: Bool?
-   let connectionType: ConnectionType
-}
-
 private struct SupportedConnectionTypesPayload: Encodable {
    let value: [ConnectionType]
 }
@@ -56,17 +48,7 @@ class ConnectivityPlugin: Plugin {
          return
       }
 
-      let connectionType = Self.resolveConnectionType(path)
-      let connected = path.status == .satisfied
-
-      // NWPath has no public captive portal signal, so only a disconnected path is known.
-      invoke.resolve(ConnectionStatusPayload(
-         connected: connected,
-         metered: path.isExpensive,
-         constrained: path.isConstrained,
-         captivePortal: connected ? nil : false,
-         connectionType: connectionType
-      ))
+      invoke.resolve(Self.connectionStatusPayload(path))
    }
 
    /// Returns the transport classes available to the current network path.
@@ -79,13 +61,12 @@ class ConnectivityPlugin: Plugin {
       }
 
       let availableInterfaces = path.availableInterfaces
-      let supportedTypes = path.status == .satisfied
-         ? IosConnectivityMapper.supportedConnectionTypes(
-            hasWifi: availableInterfaces.contains { $0.type == .wifi },
-            hasEthernet: availableInterfaces.contains { $0.type == .wiredEthernet },
-            hasCellular: availableInterfaces.contains { $0.type == .cellular }
-         )
-         : []
+      let supportedTypes = IosConnectivityMapper.supportedConnectionTypes(
+         isSatisfied: path.status == .satisfied,
+         hasWifi: availableInterfaces.contains { $0.type == .wifi },
+         hasEthernet: availableInterfaces.contains { $0.type == .wiredEthernet },
+         hasCellular: availableInterfaces.contains { $0.type == .cellular }
+      )
 
       invoke.resolve(SupportedConnectionTypesPayload(value: supportedTypes))
    }
@@ -97,8 +78,11 @@ class ConnectivityPlugin: Plugin {
    // Adapter over `IosConnectivityMapper`
    // A satisfied path that uses only `.other` or
    // `.loopback` interfaces matches none of these and maps to `.unknown`.
-   private static func resolveConnectionType(_ path: NWPath) -> ConnectionType {
-      IosConnectivityMapper.connectionType(
+   private static func connectionStatusPayload(_ path: NWPath) -> ConnectionStatus {
+      IosConnectivityMapper.connectionStatus(
+         isSatisfied: path.status == .satisfied,
+         isExpensive: path.isExpensive,
+         isConstrained: path.isConstrained,
          hasWifi: path.usesInterfaceType(.wifi),
          hasEthernet: path.usesInterfaceType(.wiredEthernet),
          hasCellular: path.usesInterfaceType(.cellular)
