@@ -1,15 +1,29 @@
 use std::fs;
+use std::future::{Future, pending, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::time::Duration;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::task::Poll;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use futures_core::Stream;
 use tracing::{debug, warn};
 use zbus::connection::Builder as ConnectionBuilder;
-use zbus::fdo::DBusProxy;
+use zbus::fdo::{DBusProxy, PropertiesChanged};
+use zbus::message::Type as MessageType;
 use zbus::names::BusName;
 use zbus::proxy::Builder as ProxyBuilder;
 use zbus::proxy::CacheProperties;
-use zbus::{Connection, ObjectPath, OwnedObjectPath, Proxy};
+use zbus::{
+   Connection, MatchRule, Message, MessageStream, ObjectPath, OwnedMatchRule, OwnedObjectPath,
+   Proxy,
+};
+use zruntime::{Event, SharedRuntime};
 
+use super::ChangeCallback;
 use crate::error::{Error, Result};
 use crate::types::{ConnectionStatus, ConnectionType, ConnectionTypes};
 
@@ -20,6 +34,39 @@ use crate::types::{ConnectionStatus, ConnectionType, ConnectionTypes};
 const DBUS_METHOD_TIMEOUT: Duration = Duration::from_millis(500);
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
+const DBUS_PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+
+// The passive fallback has no change signal, so while NetworkManager is absent
+// or does not answer, the change watcher asks for a re-read at this interval,
+// and retries an unavailable system bus at the same pace. It also asks for one
+// re-read this long after it subscribes or the last NetworkManager status
+// signal or owner change since. A re-read opens a new system-bus connection and
+// makes a few calls, or only reads a few small /proc and sysfs files when there
+// is no bus. Default routes rarely change on systems without NetworkManager, so
+// 5 s keeps a missed change short-lived while waking the process 12 times a
+// minute.
+const FALLBACK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+// The change watcher's first delay before reconnecting after its bus
+// connection ends. The delay doubles, up to `FALLBACK_CHECK_INTERVAL`, while
+// each new connection ends before that interval has passed.
+const MIN_RECONNECT_DELAY: Duration = Duration::from_millis(250);
+
+// The root NetworkManager properties that `connection_status` reads. The root
+// `Metered` mirrors the `Metered` of the primary connection's device, which is
+// where `connection_status` reads it. `ConnectivityCheckEnabled` decides whether
+// a `FULL` or `LIMITED` `Connectivity` rules out a captive portal, and can change
+// while `Connectivity` stays the same. Changes of other root properties, such as
+// `ActiveConnections` or `Devices`, are frequent while a connection activates
+// and are followed by a change of one of these when the status moves, so they
+// are ignored to avoid a full re-read for each.
+const NETWORK_MANAGER_STATUS_PROPERTIES: [&str; 5] = [
+   "Connectivity",
+   "ConnectivityCheckEnabled",
+   "State",
+   "PrimaryConnection",
+   "Metered",
+];
 
 // NetworkManager exposes cached root properties for connection state. We read
 // `Connectivity` instead of calling `CheckConnectivity()` because that method
@@ -148,7 +195,9 @@ async fn connection_status_from_connection(
          connection
       }
       Err(error) => {
-         warn!(%error, "failed to connect to Linux system bus; using passive fallback");
+         // Debug rather than warn: without a system bus, the change watcher's
+         // periodic check makes this read every few seconds.
+         debug!(%error, "failed to connect to Linux system bus; using passive fallback");
          return Ok(fallback_connection_status(fallback_paths));
       }
    };
@@ -166,7 +215,9 @@ async fn connection_status_from_connection(
                Ok(status)
             }
             Err(error) => {
-               warn!(%error, "failed to query NetworkManager; using passive fallback");
+               // Debug, as above: while NetworkManager does not answer, the
+               // periodic check repeats this read every few seconds.
+               debug!(%error, "failed to query NetworkManager; using passive fallback");
                Ok(fallback_connection_status(fallback_paths))
             }
          }
@@ -176,7 +227,9 @@ async fn connection_status_from_connection(
          Ok(fallback_connection_status(fallback_paths))
       }
       Err(error) => {
-         warn!(%error, "failed to probe NetworkManager service; using passive fallback");
+         // Debug, as above: the periodic check repeats this read every few
+         // seconds.
+         debug!(%error, "failed to probe NetworkManager service; using passive fallback");
          Ok(fallback_connection_status(fallback_paths))
       }
    }
@@ -590,14 +643,17 @@ fn fallback_connection_status(paths: &FallbackPaths<'_>) -> ConnectionStatus {
    let ipv4_route_table = match fs::read_to_string(paths.ipv4_routes) {
       Ok(route_table) => route_table,
       Err(error) => {
-         warn!(%error, "failed to read Linux IPv4 route table");
+         // The periodic check reads it every few seconds.
+         debug!(%error, "failed to read Linux IPv4 route table");
          String::new()
       }
    };
    let ipv6_route_table = match fs::read_to_string(paths.ipv6_routes) {
       Ok(route_table) => route_table,
       Err(error) => {
-         warn!(%error, "failed to read Linux IPv6 route table");
+         // Hosts without IPv6 have no table, and the periodic check reads it
+         // every few seconds.
+         debug!(%error, "failed to read Linux IPv6 route table");
          String::new()
       }
    };
@@ -846,7 +902,8 @@ fn infer_transport_from_sysfs(sys_class_net: &Path, iface: &str) -> ConnectionTy
    match try_infer_transport_from_sysfs(sys_class_net, iface) {
       Ok(connection_type) => connection_type,
       Err(error) => {
-         warn!(message = %error.message, iface, "failed to classify sysfs fallback interface");
+         // The periodic check classifies it every few seconds.
+         debug!(message = %error.message, iface, "failed to classify sysfs fallback interface");
          ConnectionType::Unknown
       }
    }
@@ -1002,6 +1059,531 @@ fn path_has_exact_component(path: impl AsRef<Path>, marker: &str) -> bool {
    })
 }
 
+/// Keeps the watcher threads running. Dropping it stops them.
+///
+/// The `connectivity-watch` thread runs the D-Bus subscriptions and only
+/// records notifications. The `connectivity-notify` thread calls the callback,
+/// so the callback can block or read the status, which starts its own D-Bus
+/// runtime. Dropping waits for the watch thread, which never runs the
+/// callback, but not for a callback in progress.
+pub(crate) struct ConnectionWatcher {
+   stop: Arc<StopSignal>,
+   notifier: ChangeNotifier,
+   thread: Option<JoinHandle<()>>,
+}
+
+/// Calls `on_change` when the connection may have changed, until the watcher
+/// is dropped.
+///
+/// A `connectivity-watch` thread subscribes on the system bus to
+/// NetworkManager's changes of the root properties [`connection_status`]
+/// reads, and to NetworkManager starting or stopping. While NetworkManager or
+/// the system bus is unavailable, [`connection_status`] uses the passive
+/// fallback, which has no change signal. So the watcher calls `on_change`
+/// every [`FALLBACK_CHECK_INTERVAL`] instead while the bus is unavailable,
+/// NetworkManager is not running, or NetworkManager did not answer a property
+/// read at the last check. It retries an unavailable bus at the same pace.
+///
+/// It also calls `on_change` once each subscription is in place, because
+/// changes made before it were not seen, once when the bus connection ends,
+/// and once [`FALLBACK_CHECK_INTERVAL`] after the subscription or the last of
+/// NetworkManager's status signals and owner changes since, which catches a
+/// read that fell back to the passive path while NetworkManager was busy.
+/// ModemManager is not watched, so a roaming change shows up with the next
+/// NetworkManager change.
+pub(crate) fn watch_connection_changes(on_change: ChangeCallback) -> Result<ConnectionWatcher> {
+   ConnectionWatcher::spawn(WatchConfig::system(), on_change)
+}
+
+impl ConnectionWatcher {
+   fn spawn(config: WatchConfig, on_change: ChangeCallback) -> Result<Self> {
+      let stop = Arc::new(StopSignal::default());
+      let notifier = ChangeNotifier::spawn(on_change)?;
+      let watch_notifier = notifier.clone();
+      let watch_stop = Arc::clone(&stop);
+      let (started_sender, started) = mpsc::sync_channel(1);
+      let thread = thread::Builder::new()
+         .name(String::from("connectivity-watch"))
+         .spawn(move || {
+            zbus::block_on(async move {
+               // The runtime for the timers: the one `block_on` runs on this
+               // thread, or, when zbus runs on Tokio, a shared one that a
+               // helper thread runs.
+               let runtime = match SharedRuntime::current() {
+                  Ok(runtime) => runtime,
+                  Err(error) => {
+                     let _ = started_sender.send(Err(error));
+                     return;
+                  }
+               };
+
+               let _ = started_sender.send(Ok(()));
+               until_stopped(
+                  &watch_stop,
+                  watch_changes(&config, &runtime, &watch_notifier),
+               )
+               .await;
+            });
+            debug!("stopped watching for Linux connection changes");
+         })
+         .map_err(|error| {
+            notifier.stop();
+            Error::DetectionFailed {
+               message: format!("failed to start the connection change watcher: {error}"),
+               code: error.raw_os_error(),
+            }
+         })?;
+      let watcher = Self {
+         stop,
+         notifier,
+         thread: Some(thread),
+      };
+
+      // Dropping `watcher` on failure reaps the thread.
+      match started.recv() {
+         Ok(Ok(())) => Ok(watcher),
+         Ok(Err(error)) => Err(Error::DetectionFailed {
+            message: format!("failed to start the connection change watcher runtime: {error}"),
+            code: error.raw_os_error(),
+         }),
+         Err(_) => Err(Error::DetectionFailed {
+            message: String::from("the connection change watcher stopped while starting"),
+            code: None,
+         }),
+      }
+   }
+}
+
+impl Drop for ConnectionWatcher {
+   fn drop(&mut self) {
+      self.notifier.stop();
+      self.stop.stop();
+
+      // The watch thread never runs the callback, so joining it cannot wait on
+      // a lock the caller holds.
+      if let Some(thread) = self.thread.take() {
+         let _ = thread.join();
+      }
+   }
+}
+
+/// Where the watcher connects and how often it checks without a change
+/// signal. Tests point it at a private bus.
+struct WatchConfig {
+   bus_address: Option<String>,
+   check_interval: Duration,
+}
+
+impl WatchConfig {
+   fn system() -> Self {
+      Self {
+         bus_address: None,
+         check_interval: FALLBACK_CHECK_INTERVAL,
+      }
+   }
+
+   async fn connect(&self) -> zbus::Result<Connection> {
+      match &self.bus_address {
+         Some(address) => bus_connection(ConnectionBuilder::address(address.as_str())).await,
+         None => system_bus_connection().await,
+      }
+   }
+}
+
+/// Tells the watcher thread to stop, from any thread.
+#[derive(Default)]
+struct StopSignal {
+   stopped: AtomicBool,
+   event: Event,
+}
+
+impl StopSignal {
+   fn stop(&self) {
+      self.stopped.store(true, Ordering::SeqCst);
+      self.event.notify(usize::MAX);
+   }
+
+   fn is_stopped(&self) -> bool {
+      self.stopped.load(Ordering::SeqCst)
+   }
+
+   async fn wait(&self) {
+      loop {
+         if self.is_stopped() {
+            return;
+         }
+
+         // Listen before the last check, so a stop in between still wakes it.
+         let listener = self.event.listen();
+
+         if self.is_stopped() {
+            return;
+         }
+         listener.await;
+      }
+   }
+}
+
+/// Records notifications for the `connectivity-notify` thread, which calls the
+/// watcher's callback after each. Notifications made before a call starts are
+/// merged into that call, which still comes after the last of them.
+#[derive(Clone)]
+struct ChangeNotifier {
+   shared: Arc<NotifierShared>,
+}
+
+#[derive(Default)]
+struct NotifierShared {
+   state: Mutex<NotifierState>,
+   wake: Condvar,
+}
+
+#[derive(Default)]
+struct NotifierState {
+   pending: bool,
+   stopped: bool,
+}
+
+impl ChangeNotifier {
+   fn spawn(on_change: ChangeCallback) -> Result<Self> {
+      let notifier = Self {
+         shared: Arc::default(),
+      };
+      let shared = Arc::clone(&notifier.shared);
+
+      thread::Builder::new()
+         .name(String::from("connectivity-notify"))
+         .spawn(move || call_after_notifications(&shared, &on_change))
+         .map_err(|error| Error::DetectionFailed {
+            message: format!("failed to start the connection change notifier: {error}"),
+            code: error.raw_os_error(),
+         })?;
+
+      Ok(notifier)
+   }
+
+   fn notify(&self) {
+      let mut state = self.shared.lock();
+
+      if !state.stopped {
+         state.pending = true;
+         self.shared.wake.notify_one();
+      }
+   }
+
+   fn stop(&self) {
+      self.shared.lock().stopped = true;
+      self.shared.wake.notify_one();
+   }
+}
+
+impl NotifierShared {
+   fn lock(&self) -> MutexGuard<'_, NotifierState> {
+      self.state.lock().unwrap_or_else(PoisonError::into_inner)
+   }
+}
+
+/// The `connectivity-notify` thread. It checks for a stop before each call, so
+/// only a call already in progress can still run once the watcher is dropped.
+fn call_after_notifications(shared: &NotifierShared, on_change: &ChangeCallback) {
+   let mut state = shared.lock();
+
+   loop {
+      if state.stopped {
+         return;
+      }
+
+      if !state.pending {
+         state = shared
+            .wake
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner);
+         continue;
+      }
+
+      state.pending = false;
+      drop(state);
+
+      // A panic must not end the notifier thread.
+      if catch_unwind(AssertUnwindSafe(|| on_change())).is_err() {
+         warn!("a connection change callback panicked");
+      }
+
+      state = shared.lock();
+   }
+}
+
+/// Runs `work` until `stop` is signalled, whatever `work` is waiting for.
+async fn until_stopped(stop: &StopSignal, work: impl Future<Output = ()>) {
+   let mut stopped = pin!(stop.wait());
+   let mut work = pin!(work);
+
+   poll_fn(|cx| {
+      if stopped.as_mut().poll(cx).is_ready() {
+         return Poll::Ready(());
+      }
+      work.as_mut().poll(cx)
+   })
+   .await;
+}
+
+/// Subscribes to NetworkManager's changes and reports them, reconnecting
+/// whenever the bus connection ends or cannot be made. Never returns.
+async fn watch_changes(config: &WatchConfig, runtime: &SharedRuntime, notifier: &ChangeNotifier) {
+   let shortest_delay = MIN_RECONNECT_DELAY.min(config.check_interval);
+   let mut reconnect_delay = shortest_delay;
+   let mut failure_reported = false;
+
+   loop {
+      match NetworkManagerSubscription::start(config).await {
+         Ok(mut subscription) => {
+            debug!("watching NetworkManager for Linux connection changes");
+            failure_reported = false;
+            notifier.notify();
+
+            let connected_at = Instant::now();
+
+            subscription
+               .report_changes(runtime, config.check_interval, notifier)
+               .await;
+            drop(subscription);
+            // The status can now come from the passive fallback.
+            notifier.notify();
+
+            // Only a connection that keeps ending soon after it is made
+            // backs off further.
+            if connected_at.elapsed() >= config.check_interval {
+               reconnect_delay = shortest_delay;
+            }
+            debug!(
+               ?reconnect_delay,
+               "D-Bus connection for Linux connection changes ended; reconnecting"
+            );
+            runtime.sleep(reconnect_delay).await;
+            reconnect_delay = reconnect_delay.saturating_mul(2).min(config.check_interval);
+         }
+         Err(error) => {
+            if failure_reported {
+               debug!(%error, "still cannot watch NetworkManager over D-Bus");
+            } else {
+               warn!(%error, "cannot watch NetworkManager over D-Bus; checking for connection changes periodically");
+               failure_reported = true;
+            }
+            notifier.notify();
+            runtime.sleep(config.check_interval).await;
+         }
+      }
+   }
+}
+
+/// The signal subscriptions of one bus connection.
+struct NetworkManagerSubscription {
+   connection: Connection,
+   owner_changes: MessageStream,
+   property_changes: MessageStream,
+}
+
+enum WatchEvent {
+   OwnerChanged,
+   PropertiesChanged(Message),
+   CheckDue,
+   ConnectionEnded,
+}
+
+impl NetworkManagerSubscription {
+   async fn start(config: &WatchConfig) -> zbus::Result<Self> {
+      let connection = config.connect().await?;
+      let owner_changes =
+         MessageStream::for_match_rule(network_manager_owner_rule()?, &connection, None).await?;
+      let property_changes =
+         MessageStream::for_match_rule(network_manager_properties_rule()?, &connection, None)
+            .await?;
+
+      Ok(Self {
+         connection,
+         owner_changes,
+         property_changes,
+      })
+   }
+
+   /// Calls the notifier for each change until the bus connection ends.
+   async fn report_changes(
+      &mut self,
+      runtime: &SharedRuntime,
+      check_interval: Duration,
+      notifier: &ChangeNotifier,
+   ) {
+      // Without a NetworkManager that answers, the passive fallback has no
+      // change signal, so a check is due every interval. With it, one check
+      // follows the subscription or the last status signal or owner change
+      // since: the read each triggers can fall back to the passive path while
+      // NetworkManager is busy, and no later signal would correct it.
+      let mut check_at = Some(Instant::now() + check_interval);
+
+      loop {
+         match self.next_event(runtime, check_at).await {
+            WatchEvent::OwnerChanged => {
+               debug!("NetworkManager started or stopped");
+               check_at = Some(Instant::now() + check_interval);
+               notifier.notify();
+            }
+            WatchEvent::PropertiesChanged(message) => {
+               if changes_status_property(message) {
+                  check_at = Some(Instant::now() + check_interval);
+                  notifier.notify();
+               }
+            }
+            WatchEvent::CheckDue => {
+               // Asked before the notification, so the read that follows finds a
+               // NetworkManager that has just answered.
+               let answers = network_manager_is_present(&self.connection)
+                  .await
+                  .unwrap_or(false);
+
+               check_at = (!answers).then(|| Instant::now() + check_interval);
+               notifier.notify();
+            }
+            WatchEvent::ConnectionEnded => return,
+         }
+      }
+   }
+
+   async fn next_event(
+      &mut self,
+      runtime: &SharedRuntime,
+      check_at: Option<Instant>,
+   ) -> WatchEvent {
+      let mut check = pin!(async {
+         match check_at {
+            Some(deadline) => runtime.sleep_until(deadline).await,
+            None => pending::<()>().await,
+         }
+      });
+
+      poll_fn(|cx| {
+         if let Poll::Ready(item) = Pin::new(&mut self.property_changes).poll_next(cx) {
+            return Poll::Ready(stream_event(item, WatchEvent::PropertiesChanged));
+         }
+         if let Poll::Ready(item) = Pin::new(&mut self.owner_changes).poll_next(cx) {
+            return Poll::Ready(stream_event(item, |_| WatchEvent::OwnerChanged));
+         }
+         check.as_mut().poll(cx).map(|()| WatchEvent::CheckDue)
+      })
+      .await
+   }
+}
+
+/// Returns whether NetworkManager owns its name and answers. One that owns it
+/// but does not answer, for example because it is stuck or confined away,
+/// leaves the status to the passive fallback, so it counts as absent.
+async fn network_manager_is_present(connection: &Connection) -> zbus::Result<bool> {
+   Ok(
+      service_has_owner(connection, NETWORK_MANAGER_SERVICE).await?
+         && network_manager_answers(connection).await,
+   )
+}
+
+/// Returns whether NetworkManager answers a read of a root property.
+async fn network_manager_answers(connection: &Connection) -> bool {
+   let connectivity = async {
+      dbus_proxy(
+         connection,
+         NETWORK_MANAGER_SERVICE,
+         NETWORK_MANAGER_PATH,
+         NETWORK_MANAGER_INTERFACE,
+      )
+      .await?
+      .get_property::<u32>("Connectivity")
+      .await
+   };
+
+   match connectivity.await {
+      Ok(_) => true,
+      Err(error) => {
+         debug!(%error, "NetworkManager does not answer; checking for connection changes periodically");
+         false
+      }
+   }
+}
+
+fn stream_event(
+   item: Option<zbus::Result<Message>>,
+   event: impl FnOnce(Message) -> WatchEvent,
+) -> WatchEvent {
+   match item {
+      Some(Ok(message)) => event(message),
+      Some(Err(error)) => {
+         // The socket reader reports its error once and then closes the
+         // connection.
+         debug!(%error, "D-Bus connection for Linux connection changes failed");
+         WatchEvent::ConnectionEnded
+      }
+      None => WatchEvent::ConnectionEnded,
+   }
+}
+
+fn network_manager_owner_rule() -> zbus::Result<OwnedMatchRule> {
+   // zbus takes the bus name as a unique name and checks it, and the bus
+   // replaces the sender of a peer's message with the peer's own unique name,
+   // so no peer can send this signal.
+   Ok(MatchRule::builder()
+      .msg_type(MessageType::Signal)
+      .sender(DBUS_SERVICE)
+      .interface(DBUS_SERVICE)
+      .member("NameOwnerChanged")
+      .add_arg(NETWORK_MANAGER_SERVICE)
+      .build()?
+      .into())
+}
+
+fn network_manager_properties_rule() -> zbus::Result<OwnedMatchRule> {
+   // The bus resolves the well-known sender to its current owner, so the rule
+   // keeps matching after NetworkManager restarts.
+   Ok(MatchRule::builder()
+      .msg_type(MessageType::Signal)
+      .sender(NETWORK_MANAGER_SERVICE)
+      .path(NETWORK_MANAGER_PATH)
+      .interface(DBUS_PROPERTIES_INTERFACE)
+      .member("PropertiesChanged")
+      .add_arg(NETWORK_MANAGER_INTERFACE)
+      .build()?
+      .into())
+}
+
+fn changes_status_property(message: Message) -> bool {
+   // NetworkManager broadcasts its signals, and the bus checks a broadcast's
+   // sender against the match rule. A signal sent to this connection directly
+   // can come from any peer, because zbus does not check a well-known sender.
+   if message.header().destination().is_some() {
+      return false;
+   }
+
+   let Some(signal) = PropertiesChanged::from_message(message) else {
+      return false;
+   };
+
+   match signal.args() {
+      Ok(args) => is_status_property_change(
+         args
+            .changed_properties()
+            .keys()
+            .copied()
+            .chain(args.invalidated_properties().iter().copied()),
+      ),
+      Err(error) => {
+         // Re-reading is the safe choice when the change is unknown.
+         debug!(%error, "failed to read a NetworkManager PropertiesChanged signal");
+         true
+      }
+   }
+}
+
+fn is_status_property_change<'a>(properties: impl IntoIterator<Item = &'a str>) -> bool {
+   properties
+      .into_iter()
+      .any(|property| NETWORK_MANAGER_STATUS_PROPERTIES.contains(&property))
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -1031,8 +1613,35 @@ mod tests {
    }
 
    #[test]
+   fn public_change_watcher_starts_and_stops_without_an_async_runtime() {
+      let watcher = crate::watch_connection_changes(|| {})
+         .expect("the change watcher should start with or without a system bus");
+
+      assert_drops_within_a_second(watcher);
+   }
+
+   #[test]
    fn limits_each_dbus_method_call_to_500_milliseconds() {
       assert_eq!(DBUS_METHOD_TIMEOUT, Duration::from_millis(500));
+   }
+
+   #[rstest]
+   #[case::connectivity(&["Connectivity"], true)]
+   #[case::connectivity_check_enabled(&["ConnectivityCheckEnabled"], true)]
+   #[case::state(&["State"], true)]
+   #[case::primary_connection(&["PrimaryConnection"], true)]
+   #[case::metered(&["Metered"], true)]
+   #[case::status_property_among_others(&["ActiveConnections", "State"], true)]
+   #[case::other_properties(&["ActiveConnections", "Devices", "WirelessEnabled"], false)]
+   #[case::no_properties(&[], false)]
+   fn recognizes_network_manager_property_changes_that_affect_the_status(
+      #[case] properties: &[&str],
+      #[case] expected: bool,
+   ) {
+      assert_eq!(
+         is_status_property_change(properties.iter().copied()),
+         expected
+      );
    }
 
    #[rstest]
@@ -1527,6 +2136,20 @@ eth0\t00000000\t015018AC\t0003\t0\t0\t0\t00000000\t0\t0\t0
       write_file(iface.join("type"), &format!("{interface_type}\n"));
    }
 
+   /// Drops `value` on another thread and fails unless the drop ends within a
+   /// second, so a drop that hangs fails the test instead of stalling the suite.
+   pub(super) fn assert_drops_within_a_second(value: impl Send + 'static) {
+      let (dropped, done) = mpsc::channel();
+
+      thread::spawn(move || {
+         drop(value);
+         let _ = dropped.send(());
+      });
+      done
+         .recv_timeout(Duration::from_secs(1))
+         .expect("the drop did not end within a second");
+   }
+
    pub(super) struct TempDir {
       path: PathBuf,
    }
@@ -1563,17 +2186,22 @@ eth0\t00000000\t015018AC\t0003\t0\t0\t0\t00000000\t0\t0\t0
 mod dbus_tests {
    use super::tests::{
       MM_MODEM_3GPP_REGISTRATION_STATE_HOME, NM_CONNECTIVITY_UNKNOWN, NM_STATE_DISCONNECTED,
-      TempDir,
+      TempDir, assert_drops_within_a_second,
    };
    use super::*;
    use rstest::rstest;
+   use std::borrow::Cow;
+   use std::collections::HashMap;
    use std::io::{BufRead, BufReader};
    use std::os::unix::fs::FileTypeExt;
    use std::path::PathBuf;
    use std::process::{Child, Command, Stdio};
-   use std::sync::Arc;
-   use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+   use std::sync::atomic::{AtomicU32, AtomicUsize};
+   use std::sync::{Arc, Mutex};
    use std::time::Instant;
+   use zbus::Variant;
+   use zbus::names::InterfaceName;
+   use zbus::object_server::SignalEmitter;
 
    const ACTIVE_PATH: &str = "/org/freedesktop/NetworkManager/ActiveConnection/1";
    const DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
@@ -1581,33 +2209,36 @@ mod dbus_tests {
    const MODEM_PATH: &str = "/org/freedesktop/ModemManager1/Modem/0";
 
    struct PrivateBus {
-      child: Child,
+      // Declared first so the daemon is gone before its directory.
+      _daemon: Daemon,
       address: String,
       directory: TempDir,
    }
 
    impl PrivateBus {
+      const SOCKET: &str = "bus";
+
       fn new() -> Self {
          let directory = TempDir::new();
-         let child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
-            .arg(format!("--address=unix:dir={}", directory.path().display()))
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("Linux D-Bus tests require dbus-daemon");
-         // Establish ownership before any fallible setup so a failed test also
-         // kills and reaps its daemon.
-         let mut bus = Self {
-            child,
-            address: String::new(),
+         let address = unix_socket_address(&directory.path().join(Self::SOCKET));
+
+         Self {
+            _daemon: Daemon::start(&address),
+            address,
             directory,
-         };
-         BufReader::new(bus.child.stdout.take().unwrap())
-            .read_line(&mut bus.address)
-            .unwrap();
-         bus.address = bus.address.trim().to_owned();
-         assert!(!bus.address.is_empty(), "private D-Bus failed to start");
-         bus
+         }
+      }
+
+      /// Replaces the daemon with a new one at the same address, which ends
+      /// every connection to the old one.
+      fn restart(&mut self) {
+         let staged = self.directory.path().join("next-bus");
+         let daemon = Daemon::start(&unix_socket_address(&staged));
+
+         // Move the new socket into place before the old daemon goes, so a
+         // client that reconnects at once finds the new daemon.
+         fs::rename(&staged, self.directory.path().join(Self::SOCKET)).unwrap();
+         self._daemon = daemon;
       }
 
       async fn connection(&self) -> Connection {
@@ -1623,11 +2254,41 @@ mod dbus_tests {
       }
    }
 
-   impl Drop for PrivateBus {
-      fn drop(&mut self) {
-         let _ = self.child.kill();
-         let _ = self.child.wait();
+   struct Daemon(Child);
+
+   impl Daemon {
+      fn start(address: &str) -> Self {
+         let child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .arg(format!("--address={address}"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Linux D-Bus tests require dbus-daemon");
+         // Establish ownership before any fallible setup so a failed test also
+         // kills and reaps its daemon.
+         let mut daemon = Self(child);
+         let mut printed_address = String::new();
+         // The daemon prints its address once it accepts connections.
+         BufReader::new(daemon.0.stdout.take().unwrap())
+            .read_line(&mut printed_address)
+            .unwrap();
+         assert!(
+            !printed_address.trim().is_empty(),
+            "private D-Bus failed to start"
+         );
+         daemon
       }
+   }
+
+   impl Drop for Daemon {
+      fn drop(&mut self) {
+         let _ = self.0.kill();
+         let _ = self.0.wait();
+      }
+   }
+
+   fn unix_socket_address(path: &Path) -> String {
+      format!("unix:path={}", path.display())
    }
 
    struct ServiceState {
@@ -2192,5 +2853,656 @@ mod dbus_tests {
          directory
       };
       assert!(!directory.exists());
+   }
+
+   const SHORT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+   // Long enough that a check is not merged with the call before it, so a test
+   // can count checks exactly.
+   const COUNTED_CHECK_INTERVAL: Duration = Duration::from_millis(300);
+   // Long enough that no periodic check runs during a test.
+   const LONG_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
+   // How long a count must stay put to show that no further call is coming.
+   const SETTLE_TIME: Duration = Duration::from_millis(100);
+
+   #[derive(Clone, Copy)]
+   enum Setup {
+      NoBus,
+      NoNetworkManager,
+      UnreadableNetworkManager,
+      NetworkManager,
+   }
+
+   /// The bus address a watcher connects to, and what serves it.
+   struct WatchTarget {
+      address: String,
+      network_manager: Option<Connection>,
+      _bus: Option<PrivateBus>,
+      _directory: TempDir,
+   }
+
+   impl WatchTarget {
+      fn new(setup: Setup) -> Self {
+         let directory = TempDir::new();
+         let bus = match setup {
+            Setup::NoBus => None,
+            Setup::NoNetworkManager | Setup::UnreadableNetworkManager | Setup::NetworkManager => {
+               Some(PrivateBus::new())
+            }
+         };
+         let network_manager = match (setup, &bus) {
+            (Setup::UnreadableNetworkManager, Some(bus)) => Some(
+               zbus::block_on(
+                  ConnectionBuilder::address(bus.address.as_str())
+                     .name(NETWORK_MANAGER_SERVICE)
+                     .serve_at(NETWORK_MANAGER_PATH, WrongManager)
+                     .build(),
+               )
+               .unwrap(),
+            ),
+            (Setup::NetworkManager, Some(bus)) => Some(zbus::block_on(network_manager(
+               bus,
+               &Arc::new(ServiceState::default()),
+            ))),
+            _ => None,
+         };
+         let address = match &bus {
+            Some(bus) => bus.address.clone(),
+            None => unix_socket_address(&directory.path().join("missing")),
+         };
+
+         Self {
+            address,
+            network_manager,
+            _bus: bus,
+            _directory: directory,
+         }
+      }
+   }
+
+   /// A test's watcher. Dropping it fails the test unless the watcher's drop
+   /// ends within a second, so a drop that hangs cannot stall the suite.
+   struct BoundedWatcher(Option<ConnectionWatcher>);
+
+   impl BoundedWatcher {
+      fn spawn(address: &str, check_interval: Duration, on_change: ChangeCallback) -> Self {
+         let watcher = ConnectionWatcher::spawn(
+            WatchConfig {
+               bus_address: Some(address.to_owned()),
+               check_interval,
+            },
+            on_change,
+         )
+         .unwrap();
+
+         Self(Some(watcher))
+      }
+   }
+
+   impl Drop for BoundedWatcher {
+      fn drop(&mut self) {
+         let Some(watcher) = self.0.take() else {
+            return;
+         };
+
+         if thread::panicking() {
+            // The test has already failed. A second panic would abort the test
+            // binary, so the drop runs in the background without a limit.
+            thread::spawn(move || drop(watcher));
+         } else {
+            assert_drops_within_a_second(watcher);
+         }
+      }
+   }
+
+   /// Starts a watcher on `address` that counts its calls.
+   fn watch(address: &str, check_interval: Duration) -> (BoundedWatcher, Arc<AtomicUsize>) {
+      let calls = Arc::new(AtomicUsize::new(0));
+      let counter = Arc::clone(&calls);
+      let watcher = BoundedWatcher::spawn(
+         address,
+         check_interval,
+         Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+         }),
+      );
+
+      (watcher, calls)
+   }
+
+   fn wait_until(condition: impl Fn() -> bool) {
+      let deadline = Instant::now() + Duration::from_secs(10);
+
+      while !condition() {
+         assert!(Instant::now() < deadline, "condition not reached in time");
+         thread::sleep(Duration::from_millis(5));
+      }
+   }
+
+   /// Waits for `expected` calls, then checks that no other call follows.
+   fn wait_for_calls(calls: &AtomicUsize, expected: usize) {
+      wait_until(|| calls.load(Ordering::SeqCst) >= expected);
+      thread::sleep(SETTLE_TIME);
+      assert_eq!(calls.load(Ordering::SeqCst), expected);
+   }
+
+   async fn emit_properties_changed(
+      service: &Connection,
+      interface: &str,
+      changed: &[&str],
+      invalidated: &[&str],
+   ) {
+      let emitter = SignalEmitter::new(service, NETWORK_MANAGER_PATH).unwrap();
+      let changed: HashMap<&str, Variant<'_>> = changed
+         .iter()
+         .map(|property| (*property, Variant::from(0_u32)))
+         .collect();
+
+      zbus::fdo::Properties::properties_changed(
+         &emitter,
+         InterfaceName::try_from(interface).unwrap(),
+         changed,
+         Cow::Borrowed(invalidated),
+      )
+      .await
+      .unwrap();
+   }
+
+   async fn emit_connectivity_changed(service: &Connection) {
+      let manager = service
+         .object_server()
+         .interface::<_, Manager>(NETWORK_MANAGER_PATH)
+         .await
+         .unwrap();
+
+      manager
+         .get()
+         .await
+         .connectivity_changed(manager.signal_emitter())
+         .await
+         .unwrap();
+   }
+
+   /// The unique name of the one connection on the bus other than `peer` and
+   /// `service`, which is the watcher's.
+   async fn watcher_name(peer: &Connection, service: &Connection) -> String {
+      let known = [peer, service].map(|connection| connection.unique_name().unwrap().to_string());
+      let names: Vec<String> = DBusProxy::new(peer)
+         .await
+         .unwrap()
+         .list_names()
+         .await
+         .unwrap()
+         .into_iter()
+         .map(|name| name.to_string())
+         .filter(|name| name.starts_with(':') && !known.contains(name))
+         .collect();
+
+      assert_eq!(names.len(), 1, "{names:?}");
+      names.into_iter().next().unwrap()
+   }
+
+   /// Sends a NetworkManager `PropertiesChanged` from `peer` to the watcher
+   /// directly. It matches the watcher's rule in every field the watcher can
+   /// check.
+   async fn send_properties_changed(peer: &Connection, watcher: &str, changed: &[&str]) {
+      let changed: HashMap<&str, Variant<'_>> = changed
+         .iter()
+         .map(|property| (*property, Variant::from(0_u32)))
+         .collect();
+
+      peer
+         .emit_signal(
+            Some(watcher),
+            NETWORK_MANAGER_PATH,
+            DBUS_PROPERTIES_INTERFACE,
+            "PropertiesChanged",
+            &(NETWORK_MANAGER_INTERFACE, changed, Vec::<&str>::new()),
+         )
+         .await
+         .unwrap();
+   }
+
+   /// Sends a `NameOwnerChanged` that reports a new NetworkManager owner from
+   /// `peer` to the watcher directly.
+   async fn send_name_owner_changed(peer: &Connection, watcher: &str) {
+      peer
+         .emit_signal(
+            Some(watcher),
+            "/org/freedesktop/DBus",
+            DBUS_SERVICE,
+            "NameOwnerChanged",
+            &(NETWORK_MANAGER_SERVICE, "", ":1.999"),
+         )
+         .await
+         .unwrap();
+   }
+
+   #[rstest]
+   #[case::connectivity(NETWORK_MANAGER_INTERFACE, &["Connectivity"], &[], true)]
+   #[case::connectivity_check_enabled(
+      NETWORK_MANAGER_INTERFACE,
+      &["ConnectivityCheckEnabled"],
+      &[],
+      true
+   )]
+   #[case::state(NETWORK_MANAGER_INTERFACE, &["State"], &[], true)]
+   #[case::primary_connection(NETWORK_MANAGER_INTERFACE, &["PrimaryConnection"], &[], true)]
+   #[case::metered(NETWORK_MANAGER_INTERFACE, &["Metered"], &[], true)]
+   #[case::invalidated(NETWORK_MANAGER_INTERFACE, &[], &["Connectivity"], true)]
+   #[case::other_property(NETWORK_MANAGER_INTERFACE, &["Devices"], &[], false)]
+   #[case::other_interface(NETWORK_MANAGER_DEVICE_INTERFACE, &["Metered"], &[], false)]
+   fn reports_network_manager_property_changes_that_affect_the_status(
+      #[case] interface: &str,
+      #[case] changed: &[&str],
+      #[case] invalidated: &[&str],
+      #[case] reported: bool,
+   ) {
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      let service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, LONG_CHECK_INTERVAL);
+
+      // The first call comes once the subscription is in place.
+      wait_for_calls(&calls, 1);
+      zbus::block_on(emit_properties_changed(
+         &service,
+         interface,
+         changed,
+         invalidated,
+      ));
+      wait_for_calls(&calls, 1 + usize::from(reported));
+      // A status change is still reported afterwards.
+      zbus::block_on(emit_connectivity_changed(&service));
+      wait_for_calls(&calls, 2 + usize::from(reported));
+   }
+
+   #[test]
+   fn ignores_signals_sent_to_the_watcher_directly() {
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      let service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, LONG_CHECK_INTERVAL);
+
+      wait_for_calls(&calls, 1);
+      zbus::block_on(async {
+         let peer = bus.connection().await;
+         let watcher = watcher_name(&peer, &service).await;
+
+         send_properties_changed(&peer, &watcher, &["Connectivity"]).await;
+         send_name_owner_changed(&peer, &watcher).await;
+      });
+      wait_for_calls(&calls, 1);
+      zbus::block_on(emit_connectivity_changed(&service));
+      wait_for_calls(&calls, 2);
+   }
+
+   #[test]
+   fn ignores_property_changes_broadcast_by_other_peers() {
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      let service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, LONG_CHECK_INTERVAL);
+
+      wait_for_calls(&calls, 1);
+      zbus::block_on(async {
+         let peer = bus.connection().await;
+
+         emit_properties_changed(&peer, NETWORK_MANAGER_INTERFACE, &["Connectivity"], &[]).await;
+      });
+      wait_for_calls(&calls, 1);
+      zbus::block_on(emit_connectivity_changed(&service));
+      wait_for_calls(&calls, 2);
+   }
+
+   #[test]
+   fn reports_network_manager_stopping_and_starting() {
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      let service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, LONG_CHECK_INTERVAL);
+
+      wait_for_calls(&calls, 1);
+      zbus::block_on(service.close()).unwrap();
+      wait_for_calls(&calls, 2);
+      let service = zbus::block_on(network_manager(&bus, &state));
+      wait_for_calls(&calls, 3);
+      // The new owner's property changes still arrive.
+      zbus::block_on(emit_connectivity_changed(&service));
+      wait_for_calls(&calls, 4);
+   }
+
+   #[test]
+   fn checks_periodically_while_network_manager_is_stopped_and_once_after_it_starts() {
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      let service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, COUNTED_CHECK_INTERVAL);
+
+      // One call once the subscription is in place and one follow-up check.
+      wait_for_calls(&calls, 2);
+      // Its last status signal, sent just before it stops, does not end the
+      // checks.
+      zbus::block_on(async {
+         emit_connectivity_changed(&service).await;
+         service.close().await
+      })
+      .unwrap();
+      // Calls as it stops, then a check every interval, which adds more calls
+      // than the one follow-up check a NetworkManager taken as present gets.
+      wait_until(|| calls.load(Ordering::SeqCst) >= 6);
+      let stopped_calls = calls.load(Ordering::SeqCst);
+      let _service = zbus::block_on(network_manager(&bus, &state));
+      // One call as it starts and one follow-up check, then nothing more. A
+      // periodic check can still come while the service starts.
+      thread::sleep(COUNTED_CHECK_INTERVAL * 3);
+      let started_calls = calls.load(Ordering::SeqCst);
+      assert!(started_calls >= stopped_calls + 2);
+      thread::sleep(COUNTED_CHECK_INTERVAL * 2);
+      assert_eq!(calls.load(Ordering::SeqCst), started_calls);
+   }
+
+   #[test]
+   fn checks_periodically_after_network_manager_stops_without_a_signal() {
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      let service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, COUNTED_CHECK_INTERVAL);
+
+      // One call once the subscription is in place and one follow-up check,
+      // after which no check is due.
+      wait_for_calls(&calls, 2);
+      zbus::block_on(service.close()).unwrap();
+      // One call as it stops, then a check every interval.
+      wait_until(|| calls.load(Ordering::SeqCst) >= 5);
+   }
+
+   #[rstest]
+   #[case::no_network_manager(Setup::NoNetworkManager)]
+   #[case::unreadable_network_manager(Setup::UnreadableNetworkManager)]
+   #[case::no_bus(Setup::NoBus)]
+   fn checks_periodically_while_the_status_comes_from_the_passive_fallback(#[case] setup: Setup) {
+      let target = WatchTarget::new(setup);
+      let (_watcher, calls) = watch(&target.address, SHORT_CHECK_INTERVAL);
+
+      wait_until(|| calls.load(Ordering::SeqCst) >= 5);
+   }
+
+   #[test]
+   fn a_status_signal_does_not_end_the_checks_for_a_network_manager_that_does_not_answer() {
+      let target = WatchTarget::new(Setup::UnreadableNetworkManager);
+      let (_watcher, calls) = watch(&target.address, COUNTED_CHECK_INTERVAL);
+
+      wait_until(|| calls.load(Ordering::SeqCst) >= 2);
+      zbus::block_on(emit_properties_changed(
+         target.network_manager.as_ref().unwrap(),
+         NETWORK_MANAGER_INTERFACE,
+         &["Connectivity"],
+         &[],
+      ));
+      // More calls than the one for the signal and the one follow-up check that a
+      // NetworkManager that answers gets.
+      let expected = calls.load(Ordering::SeqCst) + 4;
+
+      wait_until(|| calls.load(Ordering::SeqCst) >= expected);
+   }
+
+   #[test]
+   fn a_later_answer_ends_the_checks_for_a_network_manager_that_did_not_answer() {
+      // Long enough for the service to answer again before the next check.
+      const CHECK_INTERVAL: Duration = Duration::from_millis(800);
+
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      state.stall.store(true, Ordering::SeqCst);
+      let _service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, CHECK_INTERVAL);
+
+      wait_until(|| calls.load(Ordering::SeqCst) >= 2);
+      state.stall.store(false, Ordering::SeqCst);
+      // The next check, which it answers without a signal, is the last.
+      wait_until(|| calls.load(Ordering::SeqCst) >= 3);
+      thread::sleep(CHECK_INTERVAL * 2);
+      assert_eq!(calls.load(Ordering::SeqCst), 3);
+   }
+
+   #[test]
+   fn reconnects_when_the_bus_connection_ends() {
+      let mut bus = PrivateBus::new();
+      let (_watcher, calls) = watch(&bus.address, LONG_CHECK_INTERVAL);
+
+      wait_for_calls(&calls, 1);
+      bus.restart();
+      // One call as the connection ends, and one once the new subscription
+      // is in place.
+      wait_for_calls(&calls, 3);
+      let state = Arc::new(ServiceState::default());
+      let _service = zbus::block_on(network_manager(&bus, &state));
+      wait_for_calls(&calls, 4);
+   }
+
+   #[rstest]
+   #[case::network_manager(Setup::NetworkManager)]
+   #[case::no_network_manager(Setup::NoNetworkManager)]
+   #[case::no_bus(Setup::NoBus)]
+   fn dropping_the_watcher_does_not_wait_for_a_signal_or_check(#[case] setup: Setup) {
+      let target = WatchTarget::new(setup);
+      let (watcher, calls) = watch(&target.address, LONG_CHECK_INTERVAL);
+
+      wait_for_calls(&calls, 1);
+      // Fails unless the drop ends within a second.
+      drop(watcher);
+   }
+
+   #[rstest]
+   #[case::no_network_manager(Setup::NoNetworkManager)]
+   #[case::no_bus(Setup::NoBus)]
+   fn reports_nothing_after_the_watcher_is_dropped(#[case] setup: Setup) {
+      let target = WatchTarget::new(setup);
+      let (watcher, calls) = watch(&target.address, SHORT_CHECK_INTERVAL);
+
+      wait_until(|| calls.load(Ordering::SeqCst) >= 3);
+      drop(watcher);
+      // A call already in progress can still finish after the drop. The thread
+      // that makes the calls then ends and drops the callback, so no other call
+      // can follow.
+      wait_until(|| Arc::strong_count(&calls) == 1);
+   }
+
+   #[test]
+   fn checks_again_after_the_last_network_manager_signal() {
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      let service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, COUNTED_CHECK_INTERVAL);
+
+      // One call once the subscription is in place and one follow-up check.
+      wait_for_calls(&calls, 2);
+      zbus::block_on(emit_connectivity_changed(&service));
+      // One call for the signal and one follow-up check, then nothing more
+      // while NetworkManager stays quiet.
+      wait_until(|| calls.load(Ordering::SeqCst) >= 4);
+      thread::sleep(COUNTED_CHECK_INTERVAL * 2);
+      assert_eq!(calls.load(Ordering::SeqCst), 4);
+   }
+
+   #[test]
+   fn other_network_manager_signals_do_not_postpone_the_follow_up_check() {
+      let bus = PrivateBus::new();
+      let state = Arc::new(ServiceState::default());
+      let service = zbus::block_on(network_manager(&bus, &state));
+      let (_watcher, calls) = watch(&bus.address, COUNTED_CHECK_INTERVAL);
+
+      // One call once the subscription is in place and one follow-up check.
+      wait_for_calls(&calls, 2);
+      zbus::block_on(emit_connectivity_changed(&service));
+      wait_until(|| calls.load(Ordering::SeqCst) >= 3);
+      let deadline = Instant::now() + Duration::from_secs(10);
+
+      // Another root property keeps changing more often than the interval.
+      while calls.load(Ordering::SeqCst) < 4 {
+         assert!(
+            Instant::now() < deadline,
+            "the follow-up check did not come"
+         );
+         zbus::block_on(emit_properties_changed(
+            &service,
+            NETWORK_MANAGER_INTERFACE,
+            &["Devices"],
+            &[],
+         ));
+         thread::sleep(COUNTED_CHECK_INTERVAL / 3);
+      }
+      wait_for_calls(&calls, 4);
+   }
+
+   #[test]
+   fn a_callback_can_read_the_status() {
+      let target = WatchTarget::new(Setup::NoNetworkManager);
+      let fallback = Arc::new(FallbackFixture::new());
+      let reads: Arc<Mutex<Vec<Option<ConnectionStatus>>>> = Arc::default();
+      let callback = {
+         let address = target.address.clone();
+         let fallback = Arc::clone(&fallback);
+         let reads = Arc::clone(&reads);
+
+         Arc::new(move || {
+            // Reading starts a D-Bus runtime, which must not be nested in the
+            // watcher's own.
+            let read = catch_unwind(|| {
+               zbus::block_on(async {
+                  connection_status_from_connection(
+                     bus_connection(ConnectionBuilder::address(address.as_str())).await,
+                     &fallback.paths(),
+                  )
+                  .await
+               })
+            });
+            reads.lock().unwrap().push(read.ok().and_then(Result::ok));
+         })
+      };
+      let _watcher = BoundedWatcher::spawn(&target.address, SHORT_CHECK_INTERVAL, callback);
+
+      wait_until(|| reads.lock().unwrap().len() >= 3);
+
+      for read in reads.lock().unwrap().iter() {
+         assert_passive_fallback(read.as_ref().expect("the read failed"), true);
+      }
+   }
+
+   #[test]
+   fn a_panicking_callback_does_not_stop_later_notifications() {
+      let target = WatchTarget::new(Setup::NoBus);
+      let calls = Arc::new(AtomicUsize::new(0));
+      let callback = {
+         let calls = Arc::clone(&calls);
+
+         Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+               panic!("the first call panics");
+            }
+         })
+      };
+      let _watcher = BoundedWatcher::spawn(&target.address, SHORT_CHECK_INTERVAL, callback);
+
+      wait_until(|| calls.load(Ordering::SeqCst) >= 3);
+   }
+
+   #[test]
+   fn merges_notifications_made_before_a_call_starts() {
+      let (started, call_started) = mpsc::channel();
+      let (release, released) = mpsc::channel::<()>();
+      let calls = Arc::new(AtomicUsize::new(0));
+      let callback = {
+         let calls = Arc::clone(&calls);
+         let started = Mutex::new(started);
+         let released = Mutex::new(released);
+
+         Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let _ = started.lock().unwrap().send(());
+            let _ = released.lock().unwrap().recv();
+         })
+      };
+      let notifier = ChangeNotifier::spawn(callback).unwrap();
+
+      notifier.notify();
+      call_started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+      // Made while the first call runs, so one more call follows them all.
+      for _ in 0..3 {
+         notifier.notify();
+      }
+      release.send(()).unwrap();
+      call_started.recv_timeout(Duration::from_secs(10)).unwrap();
+      release.send(()).unwrap();
+      thread::sleep(SETTLE_TIME);
+      assert_eq!(calls.load(Ordering::SeqCst), 2);
+      notifier.stop();
+   }
+
+   #[test]
+   fn dropping_the_watcher_does_not_wait_for_a_blocked_callback() {
+      let target = WatchTarget::new(Setup::NoBus);
+      let lock = Arc::new(Mutex::new(()));
+      let (started, callback_started) = mpsc::channel();
+      let callback = {
+         let lock = Arc::clone(&lock);
+         let started = Mutex::new(started);
+
+         Arc::new(move || {
+            let _ = started.lock().unwrap().send(());
+            let _guard = lock.lock().unwrap();
+         })
+      };
+      let guard = lock.lock().unwrap();
+      let watcher = BoundedWatcher::spawn(&target.address, SHORT_CHECK_INTERVAL, callback);
+
+      callback_started
+         .recv_timeout(Duration::from_secs(10))
+         .unwrap();
+      // Fails unless the drop ends within a second.
+      drop(watcher);
+      drop(guard);
+   }
+
+   #[test]
+   fn a_callback_can_drop_its_own_watcher() {
+      let target = WatchTarget::new(Setup::NoBus);
+      let slot: Arc<Mutex<Option<ConnectionWatcher>>> = Arc::default();
+      let calls = Arc::new(AtomicUsize::new(0));
+      let (dropped, drop_ended) = mpsc::channel();
+      let callback = {
+         let slot = Arc::clone(&slot);
+         let calls = Arc::clone(&calls);
+         let dropped = Mutex::new(dropped);
+
+         Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let watcher = slot.lock().unwrap().take();
+
+            // Drops the watcher from inside its own callback.
+            if let Some(watcher) = watcher {
+               drop(watcher);
+               let _ = dropped.lock().unwrap().send(());
+            }
+         })
+      };
+      let watcher = ConnectionWatcher::spawn(
+         WatchConfig {
+            bus_address: Some(target.address.clone()),
+            check_interval: SHORT_CHECK_INTERVAL,
+         },
+         callback,
+      )
+      .unwrap();
+
+      *slot.lock().unwrap() = Some(watcher);
+      drop_ended
+         .recv_timeout(Duration::from_secs(10))
+         .expect("the drop in the callback did not end");
+      thread::sleep(SETTLE_TIME);
+      let calls_after_drop = calls.load(Ordering::SeqCst);
+      thread::sleep(SETTLE_TIME);
+      assert_eq!(calls.load(Ordering::SeqCst), calls_after_drop);
    }
 }

@@ -1,6 +1,9 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use tracing::{debug, warn};
 use windows::Networking::Connectivity::{
-   ConnectionCost, ConnectionProfile, NetworkConnectivityLevel, NetworkCostType, NetworkInformation,
+   ConnectionCost, ConnectionProfile, NetworkConnectivityLevel, NetworkCostType,
+   NetworkInformation, NetworkStatusChangedEventHandler,
 };
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR, S_OK};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -10,6 +13,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 
+use super::ChangeCallback;
 use crate::error::{Error, Result};
 use crate::types::{ConnectionStatus, ConnectionType, ConnectionTypes};
 
@@ -413,12 +417,59 @@ fn adapter_buffer(size_in_bytes: u32) -> Vec<IP_ADAPTER_ADDRESSES_LH> {
    vec![IP_ADAPTER_ADDRESSES_LH::default(); adapter_count.max(1)]
 }
 
+/// Keeps a `NetworkStatusChanged` handler registered.
+pub(crate) struct ConnectionWatcher {
+   token: i64,
+}
+
+/// Calls `on_change` on each
+/// [`NetworkStatusChanged`](https://learn.microsoft.com/en-us/uwp/api/windows.networking.connectivity.networkinformation.networkstatuschanged?view=winrt-28000)
+/// event until the watcher is dropped.
+///
+/// Windows raises the event on a thread pool thread. Microsoft notes that the
+/// connectivity level can take time to determine, and recommends reading it
+/// from the internet connection profile again after each event, so the caller
+/// re-reads [`connection_status`] when notified instead of receiving a status.
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.networking.connectivity.connectionprofile.getnetworkconnectivitylevel?view=winrt-28000>
+pub(crate) fn watch_connection_changes(on_change: ChangeCallback) -> Result<ConnectionWatcher> {
+   let handler = status_changed_handler(on_change);
+   let token = NetworkInformation::NetworkStatusChanged(&handler)
+      .inspect_err(|error| warn!(%error, "failed to register a Windows network status handler"))?;
+
+   debug!("registered a Windows network status handler");
+
+   Ok(ConnectionWatcher { token })
+}
+
+fn status_changed_handler(on_change: ChangeCallback) -> NetworkStatusChangedEventHandler {
+   NetworkStatusChangedEventHandler::new(move |_sender| {
+      // A panic unwinding into Windows would abort the process.
+      if catch_unwind(AssertUnwindSafe(|| on_change())).is_err() {
+         warn!("a connection change callback panicked");
+      }
+
+      Ok(())
+   })
+}
+
+impl Drop for ConnectionWatcher {
+   fn drop(&mut self) {
+      if let Err(error) = NetworkInformation::RemoveNetworkStatusChanged(self.token) {
+         warn!(%error, "failed to remove a Windows network status handler");
+      }
+   }
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
    use rstest::rstest;
+   use std::sync::Arc;
+   use std::sync::atomic::{AtomicUsize, Ordering};
+   use std::thread;
+   use std::time::{Duration, Instant};
    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, S_FALSE};
-   use windows::core::{Error, HRESULT};
+   use windows::core::{Error, HRESULT, IInspectable};
 
    #[rstest]
    #[case::internet_access(NetworkConnectivityLevel::InternetAccess, true)]
@@ -585,5 +636,46 @@ mod tests {
 
       assert_eq!(result, ERROR_BUFFER_OVERFLOW.0);
       assert_eq!(attempts, 3);
+   }
+
+   #[test]
+   fn registers_and_drops_a_network_status_watcher() {
+      let callback: ChangeCallback = Arc::new(|| {});
+      let watcher = watch_connection_changes(Arc::clone(&callback))
+         .expect("Windows registers the network status handler");
+
+      assert_eq!(Arc::strong_count(&callback), 2);
+      drop(watcher);
+
+      // Removing the handler releases it, unless an event is being delivered.
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while Arc::strong_count(&callback) > 1 && Instant::now() < deadline {
+         thread::sleep(Duration::from_millis(10));
+      }
+      assert_eq!(Arc::strong_count(&callback), 1);
+   }
+
+   #[test]
+   fn status_changed_handler_calls_the_callback() {
+      let calls = Arc::new(AtomicUsize::new(0));
+      let callback_calls = Arc::clone(&calls);
+      let handler = status_changed_handler(Arc::new(move || {
+         callback_calls.fetch_add(1, Ordering::SeqCst);
+      }));
+
+      handler
+         .Invoke(None::<&IInspectable>)
+         .expect("the handler reports success");
+
+      assert_eq!(calls.load(Ordering::SeqCst), 1);
+   }
+
+   #[test]
+   fn status_changed_handler_contains_a_panicking_callback() {
+      let handler = status_changed_handler(Arc::new(|| panic!("callback failure")));
+
+      handler
+         .Invoke(None::<&IInspectable>)
+         .expect("the panic does not reach Windows");
    }
 }

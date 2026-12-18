@@ -340,6 +340,7 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "dispatch2",
+ "futures-core",
  "rstest",
  "serde",
  "serde_json",
