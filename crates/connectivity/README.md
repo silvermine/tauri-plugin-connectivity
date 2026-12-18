@@ -20,18 +20,28 @@ connectivity = { git = "https://github.com/silvermine/tauri-plugin-connectivity"
 
 ```rust,no_run
 fn main() -> connectivity::Result<()> {
-   let status = connectivity::connection_status()?;
-
-   if status.connected
-      && status.metered == Some(false)
-      && status.constrained == Some(false)
-      && status.captive_portal != Some(true)
-   {
-      println!("network is suitable for unrestricted work");
+   match connectivity::connection_status() {
+      Ok(status) => {
+         if status.connected
+            && status.metered == Some(false)
+            && status.constrained == Some(false)
+            && status.captive_portal != Some(true)
+         {
+            println!("network is suitable for unrestricted work");
+         }
+      }
+      // On macOS, until the path monitor reports its first path.
+      Err(connectivity::Error::NotYetKnown) => println!("connection status not known yet"),
+      Err(error) => return Err(error),
    }
 
-   let supported_types = connectivity::supported_connection_types()?;
-   println!("supported transports: {supported_types:?}");
+   match connectivity::supported_connection_types() {
+      Ok(supported_types) => println!("supported transports: {supported_types:?}"),
+      Err(connectivity::Error::SupportedConnectionTypesNotYetKnown) => {
+         println!("supported transports not known yet");
+      }
+      Err(error) => return Err(error),
+   }
 
    Ok(())
 }
@@ -50,6 +60,20 @@ on macOS and Linux, so check only for `Some(true)`.
 
 Android and iOS detection remain part of the Tauri plugin's native mobile
 bridge and are not implemented by this crate.
+
+## Status Not Known Yet
+
+On macOS, `connection_status()` and `supported_connection_types()` answer from
+the latest update of an `NWPathMonitor`. The first call to either of them starts
+the monitor, which reports the first path asynchronously, shortly after. Until
+then, they return `Error::NotYetKnown` and
+`Error::SupportedConnectionTypesNotYetKnown` rather than a made-up status,
+without waiting, and a later call can succeed.
+
+Windows and Linux query the platform on each call and never return these
+errors.
+
+`Error` is `#[non_exhaustive]`, so a `match` on it needs a catch-all arm.
 
 ## Tests
 

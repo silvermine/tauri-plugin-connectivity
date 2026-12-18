@@ -190,10 +190,24 @@ Use the connection status to defer expensive operations unless the connection
 is confirmed unrestricted:
 
 ```ts
-import { connectionStatus } from '@silvermine/tauri-plugin-connectivity';
+import {
+   connectionStatus,
+   isNotYetKnown,
+   type ConnectionStatus,
+} from '@silvermine/tauri-plugin-connectivity';
 
 async function shouldDownload(): Promise<boolean> {
-   const status = await connectionStatus();
+   let status: ConnectionStatus;
+
+   try {
+      status = await connectionStatus();
+   } catch(error) {
+      if (isNotYetKnown(error)) {
+         console.debug('Connection status not known yet — deferring download');
+         return false;
+      }
+      throw error;
+   }
 
    if (!status.connected) {
       console.debug('No internet connection');
@@ -214,6 +228,10 @@ async function shouldDownload(): Promise<boolean> {
 }
 ```
 
+On macOS and iOS, a call made right after the app starts can reject because the
+status is not known yet. See
+[Handle a status that is not known yet](#handle-a-status-that-is-not-known-yet).
+
 #### Query supported transport classes
 
 Use `supportedConnectionTypes()` when the app needs to show policy settings for
@@ -231,6 +249,39 @@ async function showPolicyOptions() {
 }
 ```
 
+#### Handle a status that is not known yet
+
+On macOS and iOS, the status comes from `NWPathMonitor`, which reports the first
+network path asynchronously, shortly after the plugin starts it. A
+`connectionStatus()` or `supportedConnectionTypes()` call made before then
+rejects at once, without waiting, and a later call can succeed. See
+[Status Not Known Yet](#status-not-known-yet). Use `isNotYetKnown()` to tell
+that rejection from a failure:
+
+```ts
+import {
+   connectionStatus,
+   isNotYetKnown,
+   type ConnectionStatus,
+} from '@silvermine/tauri-plugin-connectivity';
+
+async function readStatus(): Promise<ConnectionStatus | undefined> {
+   try {
+      return await connectionStatus();
+   } catch(error) {
+      if (isNotYetKnown(error)) {
+         // A later call can succeed.
+         return undefined;
+      }
+      throw error;
+   }
+}
+```
+
+`isNotYetKnown(error)` returns `true` only for the two "not known yet"
+rejections, and `false` for any other value, including the other rejections of
+this plugin.
+
 #### Use from Rust
 
 Access the connectivity API from any Tauri manager type via the
@@ -245,10 +296,20 @@ fn check_connection<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
          println!("Connected: {}", status.connected);
          println!("Type: {:?}", status.connection_type);
       }
+      // macOS and iOS, before the first network path: see "Status Not Known Yet".
+      Err(tauri_plugin_connectivity::Error::NotYetKnown) => {
+         println!("Connection status not known yet");
+      }
       Err(e) => eprintln!("Could not detect connection status: {e}"),
    }
 }
 ```
+
+On macOS and iOS, `connection_status()` returns `Error::NotYetKnown` and
+`supported_connection_types()` returns
+`Error::SupportedConnectionTypesNotYetKnown` until the platform reports its
+first network path. `Error` is `#[non_exhaustive]`, so a `match` on it needs a
+catch-all arm.
 
 #### Use the standalone desktop crate from Rust
 
@@ -262,7 +323,13 @@ connectivity = { git = "https://github.com/silvermine/tauri-plugin-connectivity"
 
 ```rust
 fn check_connection() -> connectivity::Result<bool> {
-   let status = connectivity::connection_status()?;
+   let status = match connectivity::connection_status() {
+      Ok(status) => status,
+      // On macOS, until the path monitor reports its first path.
+      Err(connectivity::Error::NotYetKnown) => return Ok(false),
+      Err(error) => return Err(error),
+   };
+
    Ok(status.connected
       && status.captive_portal != Some(true)
       && status.metered == Some(false)
@@ -305,6 +372,27 @@ and therefore report `constrained: true` in both Rust and JavaScript. States `7`
 and `10` previously reported `false` to JavaScript; this is an intentional
 correction.
 
+### Status Not Known Yet
+
+On macOS and iOS, the plugin reads the status from `NWPathMonitor`, which
+reports the first network path asynchronously, shortly after the plugin starts
+it. The plugin starts it when it initializes, so the first path has normally
+arrived before the frontend's first call, but a call made earlier gets no
+made-up status. Until the first path arrives:
+
+| API | Result |
+| --- | ------ |
+| `connectionStatus()` | Rejects with `connection status is not known yet` |
+| `supportedConnectionTypes()` | Rejects with `supported connection types are not known yet` |
+| `connection_status()` (Rust) | `Error::NotYetKnown` |
+| `supported_connection_types()` (Rust) | `Error::SupportedConnectionTypesNotYetKnown` |
+
+None of these waits for the first path. A later query can succeed, and
+`isNotYetKnown(error)` returns `true` for both rejections.
+
+Windows, Linux, and Android read the status when they are asked, so they never
+return these errors.
+
 ### Supported Connection Types
 
 The `supportedConnectionTypes()` function returns `ConnectionType[]`. The array
@@ -329,7 +417,10 @@ features are reported only while Android exposes them as currently active
 through `ConnectivityManager`.
 
 On macOS and iOS, the array reflects the interfaces of the current network
-path reported by `NWPathMonitor`, so inactive transports are not listed.
+path reported by `NWPathMonitor`, so inactive transports are not listed. Before
+the monitor reports its first path, the promise rejects with
+`supported connection types are not known yet`. See
+[Status Not Known Yet](#status-not-known-yet).
 
 #### Platform mapping
 

@@ -43,7 +43,7 @@ swift test
 | Expensive (cellular/personal hotspot) network | Not tested | `metered: true` |
 | Low Data Mode | Not tested | `constrained: true` |
 | USB / Thunderbolt Ethernet | Not tested | `connectionType: "ethernet"` |
-| Connectivity check immediately on launch | Not tested | first call reflects the real path, not an early `.requiresConnection` snapshot |
+| Connectivity check immediately on launch | Not tested | the real status, or "not known yet" before the first path update; never a made-up disconnected status |
 | Supported transport classes on Wi-Fi + Cellular | Not tested | `supportedConnectionTypes()` returns `["wifi", "cellular"]` |
 | Supported transport classes in Airplane Mode | Not tested | `supportedConnectionTypes()` returns `[]` |
 | VPN over Wi-Fi | Not tested | connected; transport can be `unknown` and supported types can be empty when only the tunnel is exposed |
@@ -156,14 +156,60 @@ Expected response:
 
 ### Connectivity Check Immediately On Launch
 
-1. Fully quit the example app.
-2. Relaunch and read the connection status as early as possible.
-3. Confirm an online device reports `connected: true` on the first call.
-
 `NWPathMonitor` delivers its first path update asynchronously after `start()`.
-The first `connectionStatus()` call briefly waits (bounded, 200 ms) for that
-update so it does not under-report connectivity from an early
-`.requiresConnection` snapshot of `monitor.currentPath`.
+The plugin starts the monitor when it loads, so the update has normally
+arrived before the example app queries the status. Until it arrives, the
+plugin answers at once without a status: `connectionStatus()` rejects with
+`connection status is not known yet`, and `supportedConnectionTypes()` with
+`supported connection types are not known yet`.
+
+1. Connect the device to Wi-Fi, then fully quit and relaunch the example app.
+
+   Expected: the status panel shows the Wi-Fi status. If the app queried
+   before the first path update, it shows
+   `The connection status is not known yet.` instead, with
+   `connection status is not known yet` as the details. If only the
+   supported types were read before it, `Supported Connection Types` shows
+   `unavailable` and the plain note
+   `supported connection types are not known yet`.
+   Either way, the app does not pause at launch.
+
+2. Press `Refresh`, or `Try again` if the app showed that the status is not
+   known yet.
+
+   Expected: the Wi-Fi status.
+
+An online device must never report `connected: false` at launch.
+
+#### Delay The First Update
+
+The example app rarely queries early enough to see the "not known yet" answers.
+To see them every time, delay the path monitor's updates in a local build that
+you do not commit: in `init()` in `ios/Sources/ConnectivityPlugin.swift`, make
+the path update handler wait 10 seconds before it stores the path.
+
+```swift
+monitor.pathUpdateHandler = { [weak self] path in
+   Thread.sleep(forTimeInterval: 10)
+   guard let self else { return }
+```
+
+Then, connected to Wi-Fi:
+
+1. Start the example app.
+
+   Expected: the status panel shows `The connection status is not known yet.`
+   as plain text rather than as a failure, with
+   `connection status is not known yet` as the details. Details that start
+   with `connection status detection failed` and contain `NOT_YET_KNOWN` mean
+   that the plugin did not recognize the answer.
+
+2. Wait until 10 seconds have passed since the app started, then press
+   `Try again`.
+
+   Expected: the Wi-Fi status and its supported connection types.
+
+Revert the change afterwards.
 
 ### Supported Connection Types
 

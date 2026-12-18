@@ -1,6 +1,7 @@
 # macOS Connectivity Manual Testing
 
-Manual macOS scenarios for exercising `src/platform/macos.rs`.
+Manual macOS scenarios for exercising
+`crates/connectivity/src/platform/macos.rs`.
 
 The macOS backend keeps a process-lifetime `NWPathMonitor` and caches the latest
 path update. It reports connected only for a satisfied path, derives metered
@@ -11,9 +12,13 @@ macOS has no public captive portal signal, so `captivePortal` is `null` while
 connected and `false` when disconnected. The examples below leave it out.
 
 `supportedConnectionTypes()` enumerates the interfaces available to the current
-satisfied path. It does not inventory inactive network hardware. Before the
-first monitor update, and whenever the path is disconnected, it returns an
-empty array.
+satisfied path. It does not inventory inactive network hardware. Whenever the
+path is disconnected, it returns an empty array.
+
+Before the first monitor update, the backend has no status to report, so
+queries fail at once, without waiting: `connectionStatus()` rejects with
+`connection status is not known yet`, and `supportedConnectionTypes()` with
+`supported connection types are not known yet`.
 
 ## Automated Checks
 
@@ -43,7 +48,7 @@ cargo test --workspace --lib
 | Low Data Mode | Not tested | `constrained: true` |
 | Wi-Fi and Ethernet available | Not tested | preferred interface is the connection type; both can appear in supported types |
 | VPN over Wi-Fi | Not tested | transport can be `unknown` and supported types can be empty when only the tunnel is exposed |
-| Query immediately on launch | Not tested | initial cache can briefly report disconnected until the first path update |
+| Query immediately on launch | Not tested | the real status, or "not known yet" before the first path update; never a made-up disconnected status |
 
 ## Base Test Setup
 
@@ -165,10 +170,77 @@ underlying Wi-Fi interface. In that case the connection remains usable, but
 
 ### Query Immediately On Launch
 
-1. Fully quit the example app.
-2. Relaunch it and query the status immediately.
-3. Refresh after the first `NWPathMonitor` update arrives.
+The monitor callback is asynchronous. The plugin starts the monitor when it
+initializes, so its first update has normally arrived before the example app
+queries the status. A query made before that update gets no status.
 
-The monitor callback is asynchronous. Until its first update populates the
-cache, `connectionStatus()` reports disconnected and
-`supportedConnectionTypes()` returns `[]`.
+1. Connect to Wi-Fi, then fully quit and relaunch the example app.
+
+   Expected: the status panel shows the Wi-Fi status. If the app queried
+   before the first path update, it shows
+   `The connection status is not known yet.` instead, with
+   `connection status is not known yet` as the details. If only the
+   supported types were read before it, `Supported Connection Types` shows
+   `unavailable` and the plain note
+   `supported connection types are not known yet`.
+
+2. Press `Refresh`, or `Try again` if the app showed that the status is not
+   known yet.
+
+   Expected: the Wi-Fi status.
+
+#### Delay The First Update
+
+The example app rarely queries early enough to see the "not known yet" answers.
+To see them every time, delay the path monitor's updates in a local build that
+you do not commit: in `create_monitor` in
+`crates/connectivity/src/platform/macos.rs`, make the path update handler wait
+10 seconds before it stores the path.
+
+```rust
+let handler = RcBlock::new(move |path: NwPath| {
+   std::thread::sleep(std::time::Duration::from_secs(10));
+   store_connectivity(&handler_cache, read_connectivity(path));
+```
+
+Then, connected to Wi-Fi:
+
+1. Start the example app.
+
+   Expected: the status panel shows `The connection status is not known yet.`
+   as plain text rather than as a failure, with
+   `connection status is not known yet` as the details. The terminal shows
+   `DEBUG` lines that say `the connection status is not known yet`, and no
+   `WARN` line about it.
+
+2. Wait until 10 seconds have passed since the app started, then press
+   `Try again`.
+
+   Expected: the Wi-Fi status.
+
+Revert the change afterwards.
+
+#### Read From A Program
+
+To check the crate without a Tauri app, create a binary crate outside this
+checkout that depends on the checkout under test:
+
+```toml
+[dependencies]
+connectivity = { path = "<checkout>/crates/connectivity" }
+```
+
+Run this program in it. It reads the status as soon as it starts:
+
+```rust,no_run
+fn main() {
+   println!("{:?}", connectivity::connection_status());
+   std::thread::sleep(std::time::Duration::from_millis(100));
+   println!("{:?}", connectivity::connection_status());
+}
+```
+
+Expected, over a few runs while online: the first line is either
+`Err(NotYetKnown)` or the real status, and the second line is always the real
+status. Neither line is a `connected: false` status, and the first line appears
+at once.
