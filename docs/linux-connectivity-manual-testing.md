@@ -160,7 +160,7 @@ rendering issue still produces a blank page, also try this one-command variant:
 WEBKIT_DISABLE_DMABUF_RENDERER=1 npm run dev
 ```
 
-For each manual scenario, press `Refresh status` in the example app and record
+For each manual scenario, press `Refresh` in the example app and record
 the `Raw response`.
 
 The plugin reads NetworkManager's cached `Connectivity` property. Run

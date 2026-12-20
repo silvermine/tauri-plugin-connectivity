@@ -145,7 +145,7 @@ cd examples/tauri-app
 npm run tauri android dev
 ```
 
-For each scenario, press `Refresh status` in the example app and record the
+For each scenario, press `Refresh` in the example app and record the
 `Raw response`.
 
 ## Useful Observation Commands
