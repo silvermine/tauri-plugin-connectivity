@@ -93,6 +93,26 @@ dd {
    color: #64748b;
 }
 
+.changes-section {
+   margin: 24px 0;
+}
+
+.change-log {
+   max-height: 240px;
+   overflow: auto;
+   padding: 12px 12px 12px 36px;
+   margin: 12px 0 0;
+   border-radius: 8px;
+   background-color: #f1f5f9;
+   border: 1px solid #cbd5e1;
+   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+   font-size: 0.85rem;
+}
+
+.change-log:empty {
+   display: none;
+}
+
 button {
    border: 0;
    border-radius: 8px;
@@ -119,6 +139,10 @@ pre {
 .error {
    color: #b91c1c;
    font-weight: 700;
+}
+
+.source {
+   color: #64748b;
 }
 
 @media (max-width: 640px) {

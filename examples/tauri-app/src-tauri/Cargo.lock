@@ -340,10 +340,12 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "dispatch2",
+ "futures-core",
  "serde",
  "tracing",
  "windows",
  "zbus",
+ "zruntime",
 ]
 
 [[package]]

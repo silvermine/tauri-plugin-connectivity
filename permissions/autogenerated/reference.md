@@ -1,11 +1,12 @@
 ## Default Permission
 
-Allows querying the current network connection status and supported connection transport classes.
+Allows querying the current network connection status and supported connection transport classes, and observing connection status changes.
 
 #### This default permission set includes the following:
 
 - `allow-connection-status`
 - `allow-supported-connection-types`
+- `allow-observe-connection-status`
 
 ## Permission Table
 
@@ -38,6 +39,32 @@ Enables the connection_status command without any pre-configured scope.
 <td>
 
 Denies the connection_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`connectivity:allow-observe-connection-status`
+
+</td>
+<td>
+
+Enables the observe_connection_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`connectivity:deny-observe-connection-status`
+
+</td>
+<td>
+
+Denies the observe_connection_status command without any pre-configured scope.
 
 </td>
 </tr>

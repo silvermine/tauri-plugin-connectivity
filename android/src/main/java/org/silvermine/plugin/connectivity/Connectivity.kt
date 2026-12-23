@@ -21,10 +21,18 @@ class Connectivity(context: Context) {
       val capabilities = manager.getNetworkCapabilities(activeNetwork)
          ?: return NativeConnectionStatus.disconnected().toJSObject()
 
+      return connectionStatusFor(capabilities).toJSObject()
+   }
+
+   /**
+    * Maps the capabilities of the app's default network to its connection status,
+    * for a network the app is not blocked from using.
+    */
+   fun connectionStatusFor(capabilities: NetworkCapabilities): NativeConnectionStatus {
       val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
 
       if (!AndroidConnectivityMapper.isConnected(hasInternet)) {
-         return NativeConnectionStatus.disconnected().toJSObject()
+         return NativeConnectionStatus.disconnected()
       }
 
       // `TEMPORARILY_NOT_METERED` means the active network should be treated as
@@ -39,7 +47,7 @@ class Connectivity(context: Context) {
          connected = true,
          metered = metered,
          constrained = AndroidConnectivityMapper.isConstrained(
-            isBackgroundRestricted(manager),
+            isBackgroundRestricted(),
             metered
          ),
          captivePortal = captivePortal,
@@ -50,7 +58,7 @@ class Connectivity(context: Context) {
          )
       )
 
-      return status.toJSObject()
+      return status
    }
 
    fun supportedConnectionTypes(): JSObject {
@@ -89,7 +97,9 @@ class Connectivity(context: Context) {
       return result
    }
 
-   private fun isBackgroundRestricted(manager: ConnectivityManager): Boolean {
+   private fun isBackgroundRestricted(): Boolean {
+      val manager = connectivityManager ?: return false
+
       // API 24 added this status. It is `ENABLED` for Data Saver and when the user
       // turns off background data for this app.
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {

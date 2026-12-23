@@ -1,3 +1,7 @@
 [default]
-description = "Allows querying the current network connection status and supported connection transport classes."
-permissions = ["allow-connection-status", "allow-supported-connection-types"]
+description = "Allows querying the current network connection status and supported connection transport classes, and observing connection status changes."
+permissions = [
+   "allow-connection-status",
+   "allow-supported-connection-types",
+   "allow-observe-connection-status",
+]

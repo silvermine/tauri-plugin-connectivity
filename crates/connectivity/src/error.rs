@@ -4,15 +4,26 @@ use serde::{Serialize, ser::Serializer};
 
 /// Errors that can occur when detecting connectivity information.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
    /// The current platform does not support connection status detection.
    Unsupported,
+
+   /// The platform has not reported a network path yet; a later call can
+   /// succeed. This crate returns it only on macOS; the Tauri plugin also
+   /// returns it on iOS.
+   NotYetKnown,
 
    /// The platform-specific backend failed while detecting connection status.
    DetectionFailed { message: String, code: Option<i32> },
 
    /// The current platform cannot enumerate supported connection types.
    SupportedConnectionTypesUnsupported,
+
+   /// The platform has not reported a network path yet; a later call can
+   /// succeed. This crate returns it only on macOS; the Tauri plugin also
+   /// returns it on iOS.
+   SupportedConnectionTypesNotYetKnown,
 
    /// The platform-specific backend failed while enumerating supported connection types.
    SupportedConnectionTypesDetectionFailed { message: String, code: Option<i32> },
@@ -24,6 +35,9 @@ impl fmt::Display for Error {
          Self::Unsupported => {
             formatter.write_str("connection status detection is not supported on this platform")
          }
+         // The plugin's JavaScript `isNotYetKnown()` matches this text exactly. A
+         // plugin test checks that the two are equal.
+         Self::NotYetKnown => formatter.write_str("connection status is not known yet"),
          Self::DetectionFailed {
             message,
             code: Some(code),
@@ -41,6 +55,11 @@ impl fmt::Display for Error {
          }
          Self::SupportedConnectionTypesUnsupported => formatter
             .write_str("supported connection type detection is not supported on this platform"),
+         // The plugin's JavaScript `isNotYetKnown()` matches this text exactly. A
+         // plugin test checks that the two are equal.
+         Self::SupportedConnectionTypesNotYetKnown => {
+            formatter.write_str("supported connection types are not known yet")
+         }
          Self::SupportedConnectionTypesDetectionFailed {
             message,
             code: Some(code),
@@ -97,6 +116,7 @@ mod tests {
       Error::Unsupported,
       "connection status detection is not supported on this platform"
    )]
+   #[case::not_yet_known(Error::NotYetKnown, "connection status is not known yet")]
    #[case::detection_failed_without_code(
       Error::DetectionFailed {
          message: String::from("backend unavailable"),
@@ -107,6 +127,10 @@ mod tests {
    #[case::supported_connection_types_unsupported(
       Error::SupportedConnectionTypesUnsupported,
       "supported connection type detection is not supported on this platform"
+   )]
+   #[case::supported_connection_types_not_yet_known(
+      Error::SupportedConnectionTypesNotYetKnown,
+      "supported connection types are not known yet"
    )]
    #[case::supported_connection_types_detection_failed_without_code(
       Error::SupportedConnectionTypesDetectionFailed {
@@ -124,12 +148,17 @@ mod tests {
       Error::Unsupported,
       "connection status detection is not supported on this platform"
    )]
+   #[case::not_yet_known(Error::NotYetKnown, "connection status is not known yet")]
    #[case::detection_failed_with_code(
       Error::DetectionFailed {
          message: String::from("backend unavailable"),
          code: Some(-1),
       },
       "connection status detection failed with native error code -1: backend unavailable"
+   )]
+   #[case::supported_connection_types_not_yet_known(
+      Error::SupportedConnectionTypesNotYetKnown,
+      "supported connection types are not known yet"
    )]
    #[case::supported_connection_types_detection_failed_with_code(
       Error::SupportedConnectionTypesDetectionFailed {

@@ -1,10 +1,12 @@
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use block2::{Block, RcBlock};
 use dispatch2::{DispatchQueue, DispatchRetained};
 use tracing::warn;
 
+use super::ChangeCallback;
 use crate::error::{Error, Result};
 use crate::types::{ConnectionStatus, ConnectionType, ConnectionTypes};
 
@@ -43,12 +45,22 @@ unsafe extern "C" {
 // at which point the OS reclaims its resources.
 static MONITOR: OnceLock<Option<MacosConnectivityMonitor>> = OnceLock::new();
 
+// The callbacks of every live `ConnectionWatcher`, called by the monitor's
+// update handler.
+static CHANGE_LISTENERS: ChangeListeners = ChangeListeners::new();
+
 struct MacosConnectivityMonitor {
    _monitor: NwPathMonitor,
    _queue: DispatchRetained<DispatchQueue>,
    _handler: RcBlock<dyn Fn(NwPath)>,
-   cache: Arc<RwLock<Option<CachedConnectivity>>>,
+   cache: Arc<ConnectivityCache>,
 }
+
+/// The latest reported path, or [`None`] before the first update.
+///
+/// Each update replaces the whole value, so a poisoned lock still holds a
+/// complete one and is recovered rather than treated as an error.
+type ConnectivityCache = RwLock<Option<CachedConnectivity>>;
 
 /// Snapshot of the connectivity state derived from the latest reported path.
 #[derive(Clone)]
@@ -67,34 +79,39 @@ unsafe impl Sync for MacosConnectivityMonitor {}
 ///
 /// The monitor delivers path updates asynchronously on its dispatch queue,
 /// starting with an initial update shortly after `nw_path_monitor_start`.
-/// Until that first update lands, the cache is empty and this reports disconnected.
+/// Until that first update lands, the cache is empty and this returns
+/// [`Error::NotYetKnown`]; watchers are notified once the update is stored.
 /// Either way, re-check at the decision point rather than relying on earlier results.
 pub(crate) fn connection_status() -> Result<ConnectionStatus> {
    let monitor = MONITOR.get_or_init(create_monitor);
 
    monitor
       .as_ref()
-      .map(MacosConnectivityMonitor::current_status)
-      .ok_or_else(|| Error::DetectionFailed {
-         message: String::from("failed to create macOS path monitor"),
-         code: None,
-      })
+      .ok_or_else(monitor_creation_failed)?
+      .current_status()
 }
 
 /// Returns the supported transport classes of the last reported path.
 ///
-/// Until the first path update lands, the cache is empty and this reports an
-/// empty inventory, matching the disconnected status reported in that window.
+/// Until the first path update lands, the cache is empty and this returns
+/// [`Error::SupportedConnectionTypesNotYetKnown`].
 pub(crate) fn supported_connection_types() -> Result<Vec<ConnectionType>> {
    let monitor = MONITOR.get_or_init(create_monitor);
 
    monitor
       .as_ref()
-      .map(MacosConnectivityMonitor::supported_connection_types)
       .ok_or_else(|| Error::SupportedConnectionTypesDetectionFailed {
          message: String::from("failed to create macOS path monitor"),
          code: None,
-      })
+      })?
+      .supported_connection_types()
+}
+
+fn monitor_creation_failed() -> Error {
+   Error::DetectionFailed {
+      message: String::from("failed to create macOS path monitor"),
+      code: None,
+   }
 }
 
 fn create_monitor() -> Option<MacosConnectivityMonitor> {
@@ -105,15 +122,14 @@ fn create_monitor() -> Option<MacosConnectivityMonitor> {
    }
 
    let queue = DispatchQueue::new("tauri.plugin.connectivity.path", None);
-   let cache = Arc::new(RwLock::new(None));
+   let cache = Arc::new(ConnectivityCache::new(None));
    let handler_cache = Arc::clone(&cache);
-   let handler = RcBlock::new(move |path: NwPath| match handler_cache.write() {
-      Ok(mut cache) => {
-         *cache = Some(read_connectivity(path));
-      }
-      Err(error) => {
-         warn!(%error, "failed to update macOS connectivity cache");
-      }
+   let handler = RcBlock::new(move |path: NwPath| {
+      store_connectivity(&handler_cache, read_connectivity(path));
+
+      // Notify only once the write lock is released, so a read made from a
+      // callback, or after it, returns this update.
+      CHANGE_LISTENERS.notify();
    });
 
    unsafe {
@@ -131,37 +147,31 @@ fn create_monitor() -> Option<MacosConnectivityMonitor> {
 }
 
 impl MacosConnectivityMonitor {
-   fn current_status(&self) -> ConnectionStatus {
-      self
-         .cache
-         .read()
-         .map(|cache| cached_status(cache.clone()))
-         .unwrap_or_else(|error| {
-            warn!(%error, "failed to read macOS connection status cache");
-            ConnectionStatus::disconnected()
-         })
+   fn current_status(&self) -> Result<ConnectionStatus> {
+      cached_status(read_cache(&self.cache))
    }
 
-   fn supported_connection_types(&self) -> Vec<ConnectionType> {
-      self
-         .cache
-         .read()
-         .map(|cache| cached_supported_types(cache.clone()))
-         .unwrap_or_else(|error| {
-            warn!(%error, "failed to read macOS connectivity cache");
-            Vec::new()
-         })
+   fn supported_connection_types(&self) -> Result<Vec<ConnectionType>> {
+      cached_supported_types(read_cache(&self.cache))
    }
 }
 
-fn cached_status(cache: Option<CachedConnectivity>) -> ConnectionStatus {
+fn store_connectivity(cache: &ConnectivityCache, connectivity: CachedConnectivity) {
+   *cache.write().unwrap_or_else(PoisonError::into_inner) = Some(connectivity);
+}
+
+fn read_cache(cache: &ConnectivityCache) -> Option<CachedConnectivity> {
+   cache.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn cached_status(cache: Option<CachedConnectivity>) -> Result<ConnectionStatus> {
+   cache.map(|cache| cache.status).ok_or(Error::NotYetKnown)
+}
+
+fn cached_supported_types(cache: Option<CachedConnectivity>) -> Result<Vec<ConnectionType>> {
    cache
-      .map(|cache| cache.status)
-      .unwrap_or_else(ConnectionStatus::disconnected)
-}
-
-fn cached_supported_types(cache: Option<CachedConnectivity>) -> Vec<ConnectionType> {
-   cache.map(|cache| cache.supported_types).unwrap_or_default()
+      .map(|cache| cache.supported_types)
+      .ok_or(Error::SupportedConnectionTypesNotYetKnown)
 }
 
 /// Other interface types (loopback, `nw_interface_type_other`) intentionally
@@ -288,10 +298,146 @@ fn assemble_status(
    }
 }
 
+/// Keeps a callback registered with the path monitor's update handler.
+pub(crate) struct ConnectionWatcher {
+   _registration: ChangeRegistration<'static>,
+}
+
+/// Calls `on_change` after each path update until the watcher is dropped.
+///
+/// Starts the path monitor when nothing has started it yet. Every update
+/// notifies, including the first one after the monitor starts, which fills the
+/// cache that [`connection_status`] reads.
+pub(crate) fn watch_connection_changes(on_change: ChangeCallback) -> Result<ConnectionWatcher> {
+   let registration = register_then_start(&CHANGE_LISTENERS, on_change, || {
+      MONITOR.get_or_init(create_monitor).is_some()
+   })?;
+
+   Ok(ConnectionWatcher {
+      _registration: registration,
+   })
+}
+
+/// Registers `on_change`, then calls `start_monitor`, which returns whether
+/// the monitor is running.
+///
+/// Registering first means an update that arrives while the monitor starts
+/// still reaches `on_change`. The registration is removed when the monitor
+/// cannot start.
+fn register_then_start<'a>(
+   listeners: &'a ChangeListeners,
+   on_change: ChangeCallback,
+   start_monitor: impl FnOnce() -> bool,
+) -> Result<ChangeRegistration<'a>> {
+   let registration = listeners.register(on_change);
+
+   if !start_monitor() {
+      return Err(monitor_creation_failed());
+   }
+
+   Ok(registration)
+}
+
+/// Callbacks to run after each path update, in registration order.
+struct ChangeListeners {
+   state: Mutex<ListenerState>,
+}
+
+struct ListenerState {
+   next_id: u64,
+   callbacks: Vec<(u64, ChangeCallback)>,
+}
+
+impl ChangeListeners {
+   const fn new() -> Self {
+      Self {
+         state: Mutex::new(ListenerState {
+            next_id: 0,
+            callbacks: Vec::new(),
+         }),
+      }
+   }
+
+   /// Registers `callback` until the returned registration is dropped.
+   fn register(&self, callback: ChangeCallback) -> ChangeRegistration<'_> {
+      let mut state = self.lock();
+
+      state.next_id += 1;
+
+      let id = state.next_id;
+
+      state.callbacks.push((id, callback));
+
+      ChangeRegistration {
+         listeners: self,
+         id,
+      }
+   }
+
+   fn unregister(&self, id: u64) {
+      let removed = {
+         let mut state = self.lock();
+         let index = state
+            .callbacks
+            .iter()
+            .position(|(registered_id, _)| *registered_id == id);
+
+         index.map(|index| state.callbacks.remove(index))
+      };
+
+      // Dropped outside the lock: the callback can own another watcher, whose
+      // drop takes the lock too.
+      drop(removed);
+   }
+
+   /// Calls every registered callback.
+   ///
+   /// The callbacks run outside the lock, so one can register or drop a
+   /// watcher without deadlocking. A callback unregistered while this runs can
+   /// still be called once.
+   fn notify(&self) {
+      let callbacks: Vec<ChangeCallback> = self
+         .lock()
+         .callbacks
+         .iter()
+         .map(|(_, callback)| Arc::clone(callback))
+         .collect();
+
+      for callback in callbacks {
+         // A panic must neither unwind into the dispatch queue nor skip the
+         // remaining callbacks.
+         if catch_unwind(AssertUnwindSafe(move || callback())).is_err() {
+            warn!("a connection change callback panicked");
+         }
+      }
+   }
+
+   fn lock(&self) -> MutexGuard<'_, ListenerState> {
+      // No callback runs while the lock is held, so the state is consistent
+      // even when the lock is poisoned.
+      self.state.lock().unwrap_or_else(PoisonError::into_inner)
+   }
+}
+
+/// Unregisters its callback when dropped.
+struct ChangeRegistration<'a> {
+   listeners: &'a ChangeListeners,
+   id: u64,
+}
+
+impl Drop for ChangeRegistration<'_> {
+   fn drop(&mut self) {
+      self.listeners.unregister(self.id);
+   }
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
    use rstest::rstest;
+   use std::sync::mpsc;
+   use std::thread;
+   use std::time::Duration;
 
    // Members of Apple's `nw_path_status_t` and `nw_interface_type_t` enums
    // that only the tests use.
@@ -322,26 +468,58 @@ mod tests {
       );
    }
 
-   #[test]
-   fn missing_cached_status_defaults_to_disconnected() {
-      assert_eq!(cached_status(None), ConnectionStatus::disconnected());
+   fn wifi_connectivity() -> CachedConnectivity {
+      CachedConnectivity {
+         status: assemble_status(true, false, false, ConnectionType::Wifi),
+         supported_types: vec![ConnectionType::Wifi, ConnectionType::Ethernet],
+      }
    }
 
    #[test]
-   fn missing_cached_supported_types_defaults_to_empty() {
-      assert!(cached_supported_types(None).is_empty());
+   fn missing_cached_status_is_not_yet_known() {
+      assert!(matches!(cached_status(None), Err(Error::NotYetKnown)));
+   }
+
+   #[test]
+   fn missing_cached_supported_types_are_not_yet_known() {
+      assert!(matches!(
+         cached_supported_types(None),
+         Err(Error::SupportedConnectionTypesNotYetKnown)
+      ));
+   }
+
+   #[test]
+   fn cached_status_returns_cached_status() {
+      assert_eq!(
+         cached_status(Some(wifi_connectivity())).unwrap(),
+         wifi_connectivity().status
+      );
    }
 
    #[test]
    fn cached_supported_types_returns_cached_inventory() {
-      let cache = CachedConnectivity {
-         status: ConnectionStatus::disconnected(),
-         supported_types: vec![ConnectionType::Wifi, ConnectionType::Ethernet],
-      };
-
       assert_eq!(
-         cached_supported_types(Some(cache)),
+         cached_supported_types(Some(wifi_connectivity())).unwrap(),
          vec![ConnectionType::Wifi, ConnectionType::Ethernet]
+      );
+   }
+
+   #[test]
+   fn a_poisoned_cache_still_stores_and_returns_the_latest_path() {
+      let cache = Arc::new(ConnectivityCache::new(None));
+      let poisoner = Arc::clone(&cache);
+
+      let _ = std::thread::spawn(move || {
+         let _guard = poisoner.write().unwrap();
+         panic!("poison the cache");
+      })
+      .join();
+
+      assert!(cache.is_poisoned());
+      store_connectivity(&cache, wifi_connectivity());
+      assert_eq!(
+         cached_status(read_cache(&cache)).unwrap(),
+         wifi_connectivity().status
       );
    }
 
@@ -415,5 +593,140 @@ mod tests {
    #[case::i32_max(i32::MAX, false)]
    fn only_satisfied_status_is_connected(#[case] status: i32, #[case] expected: bool) {
       assert_eq!(is_connected_status(status), expected);
+   }
+
+   type Calls = Arc<Mutex<Vec<usize>>>;
+
+   /// Returns a callback that appends `label` to `calls` each time it runs.
+   fn recorder(calls: &Calls, label: usize) -> ChangeCallback {
+      let calls = Arc::clone(calls);
+
+      Arc::new(move || calls.lock().unwrap().push(label))
+   }
+
+   fn recorded(calls: &Calls) -> Vec<usize> {
+      calls.lock().unwrap().clone()
+   }
+
+   #[rstest]
+   #[case::all_registered(&[], vec![1, 2, 3])]
+   #[case::first_dropped(&[1], vec![2, 3])]
+   #[case::middle_dropped(&[2], vec![1, 3])]
+   #[case::last_dropped(&[3], vec![1, 2])]
+   #[case::all_dropped(&[1, 2, 3], Vec::new())]
+   fn notifies_registered_callbacks_in_registration_order(
+      #[case] dropped: &[usize],
+      #[case] expected: Vec<usize>,
+   ) {
+      let listeners = ChangeListeners::new();
+      let calls = Calls::default();
+      let mut registrations: Vec<_> = (1..=3)
+         .map(|label| Some(listeners.register(recorder(&calls, label))))
+         .collect();
+
+      for &label in dropped {
+         drop(registrations[label - 1].take());
+      }
+
+      listeners.notify();
+
+      assert_eq!(recorded(&calls), expected);
+   }
+
+   #[test]
+   fn notifies_each_update_until_the_registration_is_dropped() {
+      let listeners = ChangeListeners::new();
+      let calls = Calls::default();
+      let registration = listeners.register(recorder(&calls, 1));
+
+      listeners.notify();
+      listeners.notify();
+      drop(registration);
+      listeners.notify();
+
+      assert_eq!(recorded(&calls), vec![1, 1]);
+   }
+
+   #[test]
+   fn a_callback_can_drop_its_own_registration() {
+      static LISTENERS: ChangeListeners = ChangeListeners::new();
+
+      let calls = Calls::default();
+      let own_registration = Arc::new(Mutex::new(None));
+      let callback_registration = Arc::clone(&own_registration);
+      let callback_calls = recorder(&calls, 1);
+
+      *own_registration.lock().unwrap() = Some(LISTENERS.register(Arc::new(move || {
+         callback_calls();
+         drop(callback_registration.lock().unwrap().take());
+      })));
+      let (notified, has_notified) = mpsc::channel();
+
+      // On another thread, so a deadlock fails the test instead of hanging it.
+      thread::spawn(move || {
+         LISTENERS.notify();
+         LISTENERS.notify();
+         notified.send(()).unwrap();
+      });
+
+      assert!(has_notified.recv_timeout(Duration::from_secs(5)).is_ok());
+      assert_eq!(recorded(&calls), vec![1]);
+   }
+
+   #[test]
+   fn a_callback_can_own_another_registration() {
+      static LISTENERS: ChangeListeners = ChangeListeners::new();
+
+      let inner = LISTENERS.register(Arc::new(|| {}));
+      let outer = LISTENERS.register(Arc::new(move || {
+         let _ = &inner;
+      }));
+      let (dropped, has_dropped) = mpsc::channel();
+
+      // On another thread, so a deadlock fails the test instead of hanging it.
+      thread::spawn(move || {
+         drop(outer);
+         dropped.send(()).unwrap();
+      });
+
+      assert!(has_dropped.recv_timeout(Duration::from_secs(5)).is_ok());
+   }
+
+   #[test]
+   fn a_panicking_callback_does_not_stop_the_others() {
+      let listeners = ChangeListeners::new();
+      let calls = Calls::default();
+      let _panicking = listeners.register(Arc::new(|| panic!("callback failure")));
+      let _recording = listeners.register(recorder(&calls, 1));
+
+      listeners.notify();
+
+      assert_eq!(recorded(&calls), vec![1]);
+   }
+
+   #[test]
+   fn an_update_while_the_monitor_starts_reaches_the_callback() {
+      let listeners = ChangeListeners::new();
+      let calls = Calls::default();
+
+      let registration = register_then_start(&listeners, recorder(&calls, 1), || {
+         listeners.notify();
+         true
+      });
+
+      assert!(registration.is_ok());
+      assert_eq!(recorded(&calls), vec![1]);
+   }
+
+   #[test]
+   fn a_monitor_that_cannot_start_leaves_no_callback_registered() {
+      let listeners = ChangeListeners::new();
+      let calls = Calls::default();
+
+      let registration = register_then_start(&listeners, recorder(&calls, 1), || false);
+
+      assert!(matches!(registration, Err(Error::DetectionFailed { .. })));
+      listeners.notify();
+      assert!(recorded(&calls).is_empty());
    }
 }
